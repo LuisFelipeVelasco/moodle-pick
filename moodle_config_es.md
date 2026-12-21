@@ -1,0 +1,3 @@
+URL_BASE =  None
+USUARIO = None
+CONTRASENA = None
