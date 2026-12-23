@@ -72,8 +72,12 @@ MESES = {
     "diciembre": 12, "dic": 12, "dec": 12, "december": 12,
 }
 
-# Centinela devuelto cuando el usuario escribe 'atras'
+# Centinela / señal de navegación
 ATRAS = object()
+
+
+class IrACursos(Exception):
+    """Se lanza cuando el usuario escribe 'cursos' para volver directo a la lista de cursos."""
 
 
 # ── Utilidades de interfaz ────────────────────────────────────────────────────
@@ -87,13 +91,17 @@ def imprimir_pie() -> None:
     print("└─────────────────────────────────────────")
 
 
-def pedir_entrada(mensaje: str, permitir_atras: bool = False) -> str | object:
-    """Lee entrada de forma consistente: 'salir' termina siempre; 'atras' devuelve ATRAS si se permite."""
+def pedir_entrada(
+    mensaje: str, permitir_atras: bool = False, permitir_cursos: bool = True
+) -> str | object:
+    """Lee entrada: 'salir' termina, 'cursos' vuelve a cursos, 'atras' devuelve ATRAS."""
     valor = input(mensaje).strip()
     minusc = valor.lower()
     if minusc == "salir":
         print("\n  ¡Hasta luego!")
         raise SystemExit(0)
+    if permitir_cursos and minusc == "cursos":
+        raise IrACursos()
     if permitir_atras and minusc in ("atras", "atrás"):
         return ATRAS
     return valor
@@ -462,6 +470,12 @@ def resolver_metadatos_recurso(
     sesion: requests.Session, url: str, nombre_respaldo: str
 ) -> tuple[str, datetime | None, str, bool]:
     """Desenvuelve páginas HTML de Moodle y devuelve (nombre, fecha, url_final, es_archivo_real)."""
+    if "/mod/page/view.php" in url:
+        nombre = limpiar_nombre(nombre_respaldo, 115)
+        if not nombre.lower().endswith(".html"):
+            nombre += ".html"
+        return nombre, None, url, True
+
     url_candidata = agregar_parametro_url(url, "redirect", "1") if "/mod/resource/view.php" in url else url
 
     for _ in range(2):
@@ -582,6 +596,24 @@ def obtener_archivos_curso(
                 "fecha_sec": fecha_sec,
             })
 
+        # Páginas de Moodle (/mod/page/view.php) — se guardan como .html independiente
+        for enlace in sec.select('a[href*="/mod/page/view.php"]'):
+            href = urljoin(url_curso, enlace.get("href", ""))
+            href_limpio = urlunparse(urlparse(href)._replace(fragment=""))
+            if href_limpio in urls_vistas:
+                continue
+            urls_vistas.add(href_limpio)
+            etiqueta = re.sub(
+                r"\s+(Página|Pagina|Page)$", "", enlace.get_text(" ", strip=True), flags=re.I
+            ).strip()
+            elementos.append({
+                "url": href_limpio,
+                "etiqueta": etiqueta or "pagina",
+                "seccion": nombre_sec,
+                "orden_seccion": idx_sec,
+                "fecha_sec": fecha_sec,
+            })
+
         for enlace in sec.select('a[href*="/mod/folder/view.php"]'):
             url_carpeta = urljoin(url_curso, enlace.get("href", ""))
             if url_carpeta in urls_vistas:
@@ -675,11 +707,47 @@ def obtener_archivos_curso(
     return archivos
 
 
+def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destino: Path) -> Path:
+    """Descarga una Página de Moodle (/mod/page/view.php) como archivo HTML UTF-8 limpio."""
+    r = sesion.get(url_pagina, allow_redirects=True, timeout=30)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("La sesión expiró al descargar la página.")
+    sopa = BeautifulSoup(r.text, "html.parser")
+    contenido = (
+        sopa.select_one("#region-main .generalbox.centerclearfix")
+        or sopa.select_one("#region-main .generalbox")
+        or sopa.select_one("#region-main .no-overflow")
+        or sopa.select_one("[role='main']")
+        or sopa.body
+    )
+    titulo = destino.stem
+    html_interno = str(contenido) if contenido else r.text
+    doc = (
+        "<!DOCTYPE html>\n"
+        '<html lang="es"><head><meta charset="utf-8">'
+        f"<title>{titulo}</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;"
+        "margin:2rem auto;padding:0 1rem;line-height:1.6;color:#222}"
+        "img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}"
+        "td,th{border:1px solid #ddd;padding:6px 10px}</style></head><body>"
+        f"<h1>{titulo}</h1>\n{html_interno}\n</body></html>\n"
+    )
+    if destino.suffix.lower() != ".html":
+        destino = destino.with_suffix(".html")
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    destino.write_text(doc, encoding="utf-8")
+    return destino
+
+
 def descargar_archivo(sesion: requests.Session, url_archivo: str, destino: Path) -> Path:
     """
     Descarga un archivo y crea su carpeta padre SOLO tras confirmar que la respuesta
-    es un archivo válido (evita carpetas vacías ante errores o 'atras').
+    es válida (evita carpetas vacías ante errores o 'atras').
     """
+    if "/mod/page/view.php" in url_archivo:
+        return guardar_pagina_moodle_html(sesion, url_archivo, destino)
+
     url_objetivo = url_archivo
 
     for _ in range(2):
@@ -734,7 +802,7 @@ def seleccionar_curso(cursos: list[dict]) -> dict:
     imprimir_pie()
 
     while True:
-        opcion = pedir_entrada(f"  > Curso (1-{len(cursos)}, salir): ")
+        opcion = pedir_entrada(f"  > Curso (1-{len(cursos)}, salir): ", permitir_cursos=False)
         if isinstance(opcion, str) and opcion.isdigit():
             idx = int(opcion)
             if 1 <= idx <= len(cursos):
@@ -753,7 +821,7 @@ def seleccionar_modo_carga() -> tuple[int | None, bool, bool] | object:
     imprimir_pie()
 
     while True:
-        opcion = pedir_entrada("  > Modo (a-d, 1-20, atras, salir): ", permitir_atras=True)
+        opcion = pedir_entrada("  > Modo (a-d, 1-20, atras, cursos, salir): ", permitir_atras=True)
         if opcion is ATRAS:
             return ATRAS
         minusc = opcion.lower()
@@ -767,7 +835,7 @@ def seleccionar_modo_carga() -> tuple[int | None, bool, bool] | object:
             return None, True, True
         if minusc.isdigit() and 1 <= int(minusc) <= 20:
             return int(minusc), False, False
-        print("  ! Escribe a, b, c, d, un número 1-20, 'atras', o 'salir'.")
+        print("  ! Escribe a, b, c, d, un número 1-20, 'atras', 'cursos' o 'salir'.")
 
 
 def mostrar_archivos_agrupados(archivos: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
@@ -863,7 +931,7 @@ def pedir_seleccion_archivos(
 ) -> list[int] | object:
     while True:
         crudo = pedir_entrada(
-            "  > Elegir (1 2, 1-3, a, a-c), Enter = TODO, atras, salir: ",
+            "  > Elegir (1 2, 1-3, a, a-c), Enter = TODO, atras, cursos, salir: ",
             permitir_atras=True,
         )
         if crudo is ATRAS:
@@ -875,7 +943,7 @@ def pedir_seleccion_archivos(
             print(f"  ! Ignorado: {err}")
         if elegidos:
             return elegidos
-        print("  ! Selección inválida. Usa números, rangos, letras de sección, Enter, 'atras' o 'salir'.")
+        print("  ! Selección inválida. Usa números, rangos, letras de sección, Enter, 'atras', 'cursos' o 'salir'.")
 
 
 def seleccionar_carpeta_destino(dir_inicio: Path) -> Path | object:
@@ -912,7 +980,7 @@ def seleccionar_carpeta_destino(dir_inicio: Path) -> Path | object:
         print("│")
         print("│  índice = abrir carpeta  | nombre = crear/entrar")
         print("│  cd ..  = carpeta padre  | Enter  = guardar aquí")
-        print("│  atras  = archivos       | salir  = terminar")
+        print("│  atras  = archivos       | cursos = cursos | salir = terminar")
         imprimir_pie()
 
         crudo = pedir_entrada("  > Destino: ", permitir_atras=True)
@@ -946,6 +1014,180 @@ def seleccionar_carpeta_destino(dir_inicio: Path) -> Path | object:
         actual = objetivo
 
 
+def extraer_filas_pestanas_curso(texto_html: str, url_curso: str) -> list[list[dict]]:
+    """
+    Detecta filas de pestañas de Moodle formato 'onetopic' (pestañas, subpestañas, etc.).
+    Se limita al contenido principal del curso para ignorar pestañas del panel de
+    mensajería ('Contactos', 'Peticiones', etc.).
+    """
+    sopa = BeautifulSoup(texto_html, "html.parser")
+    qs_curso = parse_qs(urlparse(url_curso).query)
+    id_curso = qs_curso.get("id", [""])[0]
+    if not id_curso:
+        return []
+
+    alcance = sopa.select_one("#region-main, main, .course-content") or sopa
+    filas: list[list[dict]] = []
+    firmas_vistas: set[tuple[str, ...]] = set()
+
+    for lista_tabs in alcance.select("ul.nav-tabs, div.onetopic-tabs ul, [role='tablist']"):
+        if lista_tabs.find_parent(attrs={"data-region": "message-drawer"}) or lista_tabs.find_parent(
+            class_=lambda c: c and bool(
+                {"message-drawer", "popover-region", "navbar"} & set(c if isinstance(c, list) else c.split())
+            )
+        ):
+            continue
+
+        elementos: list[dict] = []
+        secciones_vistas: set[str] = set()
+        for a in lista_tabs.find_all("a", href=True):
+            href_crudo = a["href"].strip()
+            if href_crudo.startswith("#"):
+                continue
+            href = urljoin(url_curso, href_crudo)
+            analizada = urlparse(href)
+            if "/course/view.php" not in analizada.path:
+                continue
+            qs = parse_qs(analizada.query)
+            if qs.get("id", [""])[0] != id_curso or "section" not in qs:
+                continue
+            num_sec = qs["section"][0]
+            href_limpio = urlunparse(analizada._replace(fragment=""))
+            titulo = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            if not titulo or num_sec in secciones_vistas:
+                continue
+            secciones_vistas.add(num_sec)
+            clases = " ".join(a.get("class", [])).lower()
+            clases_padre = " ".join(a.parent.get("class", [])).lower() if a.parent else ""
+            es_activa = (
+                "active" in clases
+                or "active" in clases_padre
+                or a.get("aria-selected") == "true"
+                or a.get("aria-current") in ("true", "page")
+            )
+            elementos.append({"titulo": titulo, "url": href_limpio, "activa": es_activa})
+
+        if len(elementos) >= 2:
+            firma = tuple(el["url"] for el in elementos)
+            if firma not in firmas_vistas:
+                firmas_vistas.add(firma)
+                filas.append(elementos)
+
+    return filas
+
+
+def pagina_tiene_descargables(texto_html: str) -> bool:
+    """Devuelve True si el HTML contiene al menos un recurso o Página descargable."""
+    sopa = BeautifulSoup(texto_html, "html.parser")
+    alcance = sopa.select_one("#region-main, main, .course-content") or sopa
+    return bool(
+        alcance.select_one(
+            'a[href*="/mod/resource/view.php"], '
+            'a[href*="/pluginfile.php/"], '
+            'a[href*="/mod/folder/view.php"], '
+            'a[href*="/mod/page/view.php"]'
+        )
+    )
+
+
+def seleccionar_pestana_curso(
+    sesion: requests.Session,
+    curso: dict,
+    pila_inicial: list[tuple[str, str, int]] | None = None,
+    cache_paginas: dict[str, str] | None = None,
+    cache_visibles: dict[tuple[str, int], list[dict]] | None = None,
+) -> tuple[str, list[tuple[str, str, int]] | None] | object:
+    """
+    Si un curso usa pestañas anidadas (formato onetopic), permite navegarlas
+    como carpetas (índice / cd .. / Enter / atras / salir).
+    - Oculta pestañas hoja vacías (sin subpestañas ni archivos descargables).
+    - Impide usar Enter cuando la pestaña actual aún tiene subpestañas.
+    Devuelve (url_elegida, pila) en cursos con pestañas, (curso['url'], None)
+    en cursos normales, o ATRAS para volver a la selección de cursos.
+    """
+    if cache_paginas is None:
+        cache_paginas = {}
+    if cache_visibles is None:
+        cache_visibles = {}
+
+    def obtener_html(url: str) -> str:
+        if url not in cache_paginas:
+            r = sesion.get(url, timeout=25)
+            if "/login/" in r.url:
+                raise SystemExit("  ✗ La sesión expiró. Vuelve a ejecutar el programa.")
+            cache_paginas[url] = r.text
+        return cache_paginas[url]
+
+    def obtener_pestanas_visibles(url_actual: str, nivel: int) -> list[dict]:
+        clave = (url_actual, nivel)
+        if clave in cache_visibles:
+            return cache_visibles[clave]
+        html = obtener_html(url_actual)
+        filas = extraer_filas_pestanas_curso(html, url_actual)
+        fila_cruda = filas[nivel] if nivel < len(filas) else []
+        visibles: list[dict] = []
+        for tab in fila_cruda:
+            html_tab = obtener_html(tab["url"])
+            sub_filas = extraer_filas_pestanas_curso(html_tab, tab["url"])
+            if len(sub_filas) > nivel + 1 or pagina_tiene_descargables(html_tab):
+                visibles.append(tab)
+        cache_visibles[clave] = visibles
+        return visibles
+
+    html_raiz = obtener_html(curso["url"])
+    filas_raiz = extraer_filas_pestanas_curso(html_raiz, curso["url"])
+    if not filas_raiz:
+        return curso["url"], None
+
+    pila: list[tuple[str, str, int]] = (
+        list(pila_inicial) if pila_inicial else [(curso["nombre"], curso["url"], 0)]
+    )
+
+    while True:
+        _, url_actual, nivel = pila[-1]
+        fila_activa = obtener_pestanas_visibles(url_actual, nivel)
+        ruta_visible = " / ".join(nombre for nombre, _, _ in pila)
+
+        imprimir_encabezado("Secciones del curso (pestañas)")
+        print(f"│  Actual: {ruta_visible}")
+        print("│")
+        if fila_activa:
+            for i, tab in enumerate(fila_activa, start=1):
+                marca = " *" if tab["activa"] else ""
+                print(f"│  [{i}] {tab['titulo']}/{marca}")
+            print("│")
+            print("│  índice = abrir pestaña   | cd .. = pestaña padre")
+            print("│  cursos = cursos          | salir = terminar")
+        else:
+            print("│  (no hay subpestañas aquí)")
+            print("│")
+            print("│  Enter  = cargar archivos | cd .. = pestaña padre")
+            print("│  cursos = cursos          | salir = terminar")
+        imprimir_pie()
+
+        crudo = pedir_entrada("  > Sección: ")
+        if crudo.lower() in ("cd ..", "cd.."):
+            if len(pila) > 1:
+                pila.pop()
+            else:
+                print("  ! Ya estás en el nivel superior del curso.")
+            continue
+        if crudo == "":
+            if fila_activa:
+                print("  ! Esta sección tiene subpestañas. Abre una primero para cargar sus archivos.")
+                continue
+            return url_actual, pila
+        if crudo.isdigit():
+            idx = int(crudo)
+            if 1 <= idx <= len(fila_activa):
+                elegida = fila_activa[idx - 1]
+                pila.append((elegida["titulo"], elegida["url"], nivel + 1))
+                continue
+            print(f"  ! Escribe 1-{len(fila_activa)}, 'cd ..', 'cursos' o 'salir'.")
+            continue
+        print("  ! Entrada inválida. Escribe un número, 'cd ..', 'cursos' o 'salir'.")
+
+
 def menu_siguiente_paso() -> str | object:
     imprimir_encabezado("Siguiente paso")
     print("│  [1] Elegir otro modo de carga")
@@ -953,7 +1195,7 @@ def menu_siguiente_paso() -> str | object:
     imprimir_pie()
 
     while True:
-        opcion = pedir_entrada("  > Opción (1-2, atras, salir): ", permitir_atras=True)
+        opcion = pedir_entrada("  > Opción (1-2, atras, cursos, salir): ", permitir_atras=True)
         if opcion is ATRAS:
             return ATRAS
         if opcion in ("1", "2"):
@@ -973,106 +1215,132 @@ def principal() -> None:
 
         while True:
             curso = seleccionar_curso(cursos)
-            cache_modos: dict[tuple[int | None, bool], list[dict]] = {}
-            ultimo_modo: tuple[int | None, bool, bool] | None = None
-            reutilizar_modo = False
+            pila_tabs: list[tuple[str, str, int]] | None = None
+            cache_paginas_tabs: dict[str, str] = {}
+            cache_visibles_tabs: dict[tuple[str, int], list[dict]] = {}
+            cache_modos: dict[tuple[str, int | None, bool], list[dict]] = {}
 
-            while True:
-                if reutilizar_modo and ultimo_modo is not None:
-                    ultimas_n, resolver_meta, _ = ultimo_modo
-                    autodescargar = False
-                    reutilizar_modo = False
-                else:
-                    modo = seleccionar_modo_carga()
-                    if modo is ATRAS:
-                        break
-                    ultimo_modo = modo
-                    ultimas_n, resolver_meta, autodescargar = modo
-
-                clave_modo = (ultimas_n, resolver_meta)
-                if clave_modo not in cache_modos:
-                    print(f"\n  ↻ Escaneando '{curso['nombre']}'...")
-                    cache_modos[clave_modo] = obtener_archivos_curso(
+            try:
+                while True:
+                    res_tab = seleccionar_pestana_curso(
                         sesion,
-                        curso["url"],
-                        ultimas_n_secciones=ultimas_n,
-                        resolver_metadatos=resolver_meta,
+                        curso,
+                        pila_inicial=pila_tabs,
+                        cache_paginas=cache_paginas_tabs,
+                        cache_visibles=cache_visibles_tabs,
                     )
-                else:
-                    print("\n  ✓ Usando lista en caché.")
+                    if res_tab is ATRAS:
+                        break
+                    url_curso_objetivo, pila_tabs = res_tab
 
-                mostrados = cache_modos[clave_modo]
-                if not mostrados:
-                    print("  ! No se encontraron archivos descargables.")
-                    continue
+                    ultimo_modo: tuple[int | None, bool, bool] | None = None
+                    reutilizar_modo = False
+                    volver_a_cursos = False
 
-                if autodescargar:
-                    if ultimas_n == 1:
-                        titulo_sec = mostrados[-1]["seccion"]
-                        imprimir_encabezado(f"Última sección: {titulo_sec} ({len(mostrados)} archivo(s))")
-                        indexados = sorted(mostrados, key=lambda x: x["nombre"].lower())
-                        for idx, a in enumerate(indexados, start=1):
-                            print(f"│  {idx:>2}. {a['nombre']}")
-                        imprimir_pie()
-                    else:
-                        indexados, _ = mostrar_archivos_agrupados(mostrados)
-                    elegidos = list(range(1, len(indexados) + 1))
-                else:
-                    indexados, mapa_secciones = mostrar_archivos_agrupados(mostrados)
-                    elegidos = pedir_seleccion_archivos(len(indexados), mapa_secciones)
-                    if elegidos is ATRAS:
-                        continue
+                    while True:
+                        if reutilizar_modo and ultimo_modo is not None:
+                            ultimas_n, resolver_meta, _ = ultimo_modo
+                            autodescargar = False
+                            reutilizar_modo = False
+                        else:
+                            modo = seleccionar_modo_carga()
+                            if modo is ATRAS:
+                                if pila_tabs is None:
+                                    volver_a_cursos = True
+                                break
+                            ultimo_modo = modo
+                            ultimas_n, resolver_meta, autodescargar = modo
 
-                dir_destino = seleccionar_carpeta_destino(DIR_TRABAJO)
-                if dir_destino is ATRAS:
-                    if not autodescargar:
-                        reutilizar_modo = True
-                    continue
+                        clave_modo = (url_curso_objetivo, ultimas_n, resolver_meta)
+                        if clave_modo not in cache_modos:
+                            print(f"\n  ↻ Escaneando '{curso['nombre']}'...")
+                            cache_modos[clave_modo] = obtener_archivos_curso(
+                                sesion,
+                                url_curso_objetivo,
+                                ultimas_n_secciones=ultimas_n,
+                                resolver_metadatos=resolver_meta,
+                            )
+                        else:
+                            print("\n  ✓ Usando lista en caché.")
 
-                print(f"\n  ↻ Procesando {len(elegidos)} archivo(s) → '{dir_destino}'\n")
-                ok = 0
-                omitidos = 0
-                fallos = 0
-
-                for n in elegidos:
-                    item = indexados[n - 1]
-                    url_orig = item["url"]
-                    nombre = item["nombre"]
-                    url_descarga = url_orig
-
-                    if not item.get("resuelto", True):
-                        nombre, _, url_descarga, es_real = resolver_metadatos_recurso(
-                            sesion, url_orig, nombre
-                        )
-                        if not es_real:
-                            print(f"  - OMITIDO {item['nombre']} (no es un archivo descargable)")
-                            omitidos += 1
+                        mostrados = cache_modos[clave_modo]
+                        if not mostrados:
+                            print("  ! No se encontraron archivos descargables.")
                             continue
 
-                    objetivo = dir_destino / nombre
-                    if objetivo.exists():
-                        print(f"  - OMITIDO {nombre} (ya existe)")
-                        omitidos += 1
-                        continue
+                        if autodescargar:
+                            if ultimas_n == 1:
+                                titulo_sec = mostrados[-1]["seccion"]
+                                imprimir_encabezado(f"Última sección: {titulo_sec} ({len(mostrados)} archivo(s))")
+                                indexados = sorted(mostrados, key=lambda x: x["nombre"].lower())
+                                for idx, a in enumerate(indexados, start=1):
+                                    print(f"│  {idx:>2}. {a['nombre']}")
+                                imprimir_pie()
+                            else:
+                                indexados, _ = mostrar_archivos_agrupados(mostrados)
+                            elegidos = list(range(1, len(indexados) + 1))
+                        else:
+                            indexados, mapa_secciones = mostrar_archivos_agrupados(mostrados)
+                            elegidos = pedir_seleccion_archivos(len(indexados), mapa_secciones)
+                            if elegidos is ATRAS:
+                                continue
 
-                    try:
-                        guardado = descargar_archivo(sesion, url_descarga, objetivo)
-                        kb = guardado.stat().st_size / 1024.0
-                        print(f"  ✓ OK      {guardado.name} ({kb:.1f} KB)")
-                        ok += 1
-                    except Exception as e:
-                        print(f"  ✗ FALLO   {nombre}: {e}")
-                        fallos += 1
+                        dir_destino = seleccionar_carpeta_destino(DIR_TRABAJO)
+                        if dir_destino is ATRAS:
+                            if not autodescargar:
+                                reutilizar_modo = True
+                            continue
 
-                print(f"\n  Resumen: {ok} descargado(s), {omitidos} omitido(s), {fallos} fallido(s).")
+                        print(f"\n  ↻ Procesando {len(elegidos)} archivo(s) → '{dir_destino}'\n")
+                        ok = 0
+                        omitidos = 0
+                        fallos = 0
 
-                accion = menu_siguiente_paso()
-                if accion is ATRAS:
-                    reutilizar_modo = True
-                elif accion == "1":
-                    continue
-                elif accion == "2":
-                    break
+                        for n in elegidos:
+                            item = indexados[n - 1]
+                            url_orig = item["url"]
+                            nombre = item["nombre"]
+                            url_descarga = url_orig
+
+                            if not item.get("resuelto", True):
+                                nombre, _, url_descarga, es_real = resolver_metadatos_recurso(
+                                    sesion, url_orig, nombre
+                                )
+                                if not es_real:
+                                    print(f"  - OMITIDO {item['nombre']} (no es un archivo descargable)")
+                                    omitidos += 1
+                                    continue
+
+                            objetivo = dir_destino / nombre
+                            if objetivo.exists():
+                                print(f"  - OMITIDO {nombre} (ya existe)")
+                                omitidos += 1
+                                continue
+
+                            try:
+                                guardado = descargar_archivo(sesion, url_descarga, objetivo)
+                                kb = guardado.stat().st_size / 1024.0
+                                print(f"  ✓ OK      {guardado.name} ({kb:.1f} KB)")
+                                ok += 1
+                            except Exception as e:
+                                print(f"  ✗ FALLO   {nombre}: {e}")
+                                fallos += 1
+
+                        print(f"\n  Resumen: {ok} descargado(s), {omitidos} omitido(s), {fallos} fallido(s).")
+
+                        accion = menu_siguiente_paso()
+                        if accion is ATRAS:
+                            reutilizar_modo = True
+                        elif accion == "1":
+                            continue
+                        elif accion == "2":
+                            volver_a_cursos = True
+                            break
+
+                    if volver_a_cursos:
+                        break
+            except IrACursos:
+                continue
     except (KeyboardInterrupt, EOFError):
         print("\n\n  Interrumpido. ¡Hasta luego!")
 
