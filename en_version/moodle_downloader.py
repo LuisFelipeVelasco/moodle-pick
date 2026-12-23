@@ -72,8 +72,12 @@ SPANISH_MONTHS = {
     "diciembre": 12, "dic": 12, "dec": 12, "december": 12,
 }
 
-# Sentinel returned when user types 'back'
+# Sentinel / signal for navigation
 BACK = object()
+
+
+class GoToCourses(Exception):
+    """Raised when the user types 'courses' to jump straight back to course selection."""
 
 
 # ── UI Helpers ────────────────────────────────────────────────────────────────
@@ -87,13 +91,17 @@ def print_footer() -> None:
     print("└─────────────────────────────────────────")
 
 
-def ask_input(prompt: str, allow_back: bool = False) -> str | object:
-    """Read input consistently. 'exit' always quits; 'back' returns BACK if allowed."""
+def ask_input(
+    prompt: str, allow_back: bool = False, allow_courses: bool = True
+) -> str | object:
+    """Read input consistently: 'exit' quits, 'courses' jumps to courses, 'back' returns BACK."""
     val = input(prompt).strip()
     low = val.lower()
     if low == "exit":
         print("\n  Goodbye!")
         raise SystemExit(0)
+    if allow_courses and low == "courses":
+        raise GoToCourses()
     if allow_back and low == "back":
         return BACK
     return val
@@ -467,6 +475,12 @@ def resolve_resource_metadata(
     session: requests.Session, url: str, fallback_name: str
 ) -> tuple[str, datetime | None, str, bool]:
     """Unwrap Moodle resource HTML pages and return (filename, file_dt, final_url, is_real_file)."""
+    if "/mod/page/view.php" in url:
+        name = clean_name(fallback_name, 115)
+        if not name.lower().endswith(".html"):
+            name += ".html"
+        return name, None, url, True
+
     candidate_url = add_query_param(url, "redirect", "1") if "/mod/resource/view.php" in url else url
 
     for _ in range(2):
@@ -590,6 +604,25 @@ def fetch_course_files(
                 "sec_dt": sec_dt,
             })
 
+        # Moodle Page activities (/mod/page/view.php) — saved as clean standalone .html
+        for a in sec.select('a[href*="/mod/page/view.php"]'):
+            href = urljoin(course_url, a.get("href", ""))
+            parsed_page = urlparse(href)
+            clean_href = urlunparse(parsed_page._replace(fragment=""))
+            if clean_href in seen_urls:
+                continue
+            seen_urls.add(clean_href)
+            label = re.sub(
+                r"\s+(Página|Pagina|Page)$", "", a.get_text(" ", strip=True), flags=re.I
+            ).strip()
+            sec_items.append({
+                "url": clean_href,
+                "label": label or "page",
+                "section": sec_name,
+                "section_order": sec_idx,
+                "sec_dt": sec_dt,
+            })
+
         for a in sec.select('a[href*="/mod/folder/view.php"]'):
             folder_url = urljoin(course_url, a.get("href", ""))
             if folder_url in seen_urls:
@@ -683,11 +716,47 @@ def fetch_course_files(
     return files
 
 
+def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) -> Path:
+    """Download a Moodle Page (/mod/page/view.php) as a clean standalone UTF-8 HTML file."""
+    r = session.get(page_url, allow_redirects=True, timeout=30)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("Session expired while downloading page.")
+    soup = BeautifulSoup(r.text, "html.parser")
+    content = (
+        soup.select_one("#region-main .generalbox.centerclearfix")
+        or soup.select_one("#region-main .generalbox")
+        or soup.select_one("#region-main .no-overflow")
+        or soup.select_one("[role='main']")
+        or soup.body
+    )
+    title = dest.stem
+    inner_html = str(content) if content else r.text
+    doc = (
+        "<!DOCTYPE html>\n"
+        '<html lang="es"><head><meta charset="utf-8">'
+        f"<title>{title}</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;"
+        "margin:2rem auto;padding:0 1rem;line-height:1.6;color:#222}"
+        "img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}"
+        "td,th{border:1px solid #ddd;padding:6px 10px}</style></head><body>"
+        f"<h1>{title}</h1>\n{inner_html}\n</body></html>\n"
+    )
+    if dest.suffix.lower() != ".html":
+        dest = dest.with_suffix(".html")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(doc, encoding="utf-8")
+    return dest
+
+
 def download_file(session: requests.Session, fileurl: str, dest: Path) -> Path:
     """
     Download a file and create its parent folder ONLY after confirming a valid
-    non-HTML response (prevents empty/orphaned folders on errors or 'back').
+    response (prevents empty/orphaned folders on errors or 'back').
     """
+    if "/mod/page/view.php" in fileurl:
+        return save_moodle_page_html(session, fileurl, dest)
+
     target_url = fileurl
 
     for _ in range(2):
@@ -743,7 +812,7 @@ def select_course(courses: list[dict]) -> dict:
     print_footer()
 
     while True:
-        choice = ask_input(f"  > Course (1-{len(courses)}, exit): ")
+        choice = ask_input(f"  > Course (1-{len(courses)}, exit): ", allow_courses=False)
         if isinstance(choice, str) and choice.isdigit():
             idx = int(choice)
             if 1 <= idx <= len(courses):
@@ -762,7 +831,7 @@ def select_load_mode() -> tuple[int | None, bool, bool] | object:
     print_footer()
 
     while True:
-        choice = ask_input("  > Mode (a-d, 1-20, back, exit): ", allow_back=True)
+        choice = ask_input("  > Mode (a-d, 1-20, back, courses, exit): ", allow_back=True)
         if choice is BACK:
             return BACK
         low = choice.lower()
@@ -776,7 +845,7 @@ def select_load_mode() -> tuple[int | None, bool, bool] | object:
             return None, True, True
         if low.isdigit() and 1 <= int(low) <= 20:
             return int(low), False, False
-        print("  ! Enter a, b, c, d, a number 1-20, 'back', or 'exit'.")
+        print("  ! Enter a, b, c, d, a number 1-20, 'back', 'courses', or 'exit'.")
 
 
 def display_files_grouped(files: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
@@ -870,7 +939,7 @@ def parse_selection(
 def prompt_file_selection(max_idx: int, section_map: dict[str, list[int]]) -> list[int] | object:
     while True:
         raw = ask_input(
-            "  > Select (1 2, 1-3, a, a-c), Enter = ALL, back, exit: ",
+            "  > Select (1 2, 1-3, a, a-c), Enter = ALL, back, courses, exit: ",
             allow_back=True,
         )
         if raw is BACK:
@@ -882,7 +951,7 @@ def prompt_file_selection(max_idx: int, section_map: dict[str, list[int]]) -> li
             print(f"  ! Ignored: {err}")
         if picks:
             return picks
-        print("  ! No valid selection. Try numbers, ranges, section letters, Enter, 'back', or 'exit'.")
+        print("  ! No valid selection. Try numbers, ranges, section letters, Enter, 'back', 'courses', or 'exit'.")
 
 
 def select_destination_dir(start_dir: Path) -> Path | object:
@@ -920,7 +989,7 @@ def select_destination_dir(start_dir: Path) -> Path | object:
         print("│")
         print("│  index = open folder   | name = create/enter folder")
         print("│  cd .. = parent folder | Enter = save here")
-        print("│  back  = Moodle files  | exit  = quit")
+        print("│  back  = Moodle files  | courses = courses | exit = quit")
         print_footer()
 
         raw = ask_input("  > Destination: ", allow_back=True)
@@ -954,6 +1023,182 @@ def select_destination_dir(start_dir: Path) -> Path | object:
         current = target
 
 
+def extract_course_tab_rows(html_text: str, course_url: str) -> list[list[dict]]:
+    """
+    Detect Moodle 'onetopic' tab rows (top-level tabs, sub-tabs, sub-sub-tabs).
+    Scoped to the main course content so messaging drawer tabs ('Contactos',
+    'Peticiones', etc.) are never mistaken for course sections.
+    """
+    soup = BeautifulSoup(html_text, "html.parser")
+    qs_course = parse_qs(urlparse(course_url).query)
+    course_id = qs_course.get("id", [""])[0]
+    if not course_id:
+        return []
+
+    scope = soup.select_one("#region-main, main, .course-content") or soup
+    rows: list[list[dict]] = []
+    seen_row_sigs: set[tuple[str, ...]] = set()
+
+    for tablist in scope.select("ul.nav-tabs, div.onetopic-tabs ul, [role='tablist']"):
+        # Skip messaging drawer / popover / navbar tablists (match exact class tokens, not 'drawers' layout wrapper)
+        if tablist.find_parent(attrs={"data-region": "message-drawer"}) or tablist.find_parent(
+            class_=lambda c: c and bool(
+                {"message-drawer", "popover-region", "navbar"} & set(c if isinstance(c, list) else c.split())
+            )
+        ):
+            continue
+
+        row_items: list[dict] = []
+        seen_sections: set[str] = set()
+        for a in tablist.find_all("a", href=True):
+            raw_href = a["href"].strip()
+            if raw_href.startswith("#"):
+                continue
+            href = urljoin(course_url, raw_href)
+            parsed = urlparse(href)
+            if "/course/view.php" not in parsed.path:
+                continue
+            qs = parse_qs(parsed.query)
+            if qs.get("id", [""])[0] != course_id or "section" not in qs:
+                continue
+            sec_num = qs["section"][0]
+            clean_href = urlunparse(parsed._replace(fragment=""))
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            if not title or sec_num in seen_sections:
+                continue
+            seen_sections.add(sec_num)
+            classes = " ".join(a.get("class", [])).lower()
+            parent_cls = " ".join(a.parent.get("class", [])).lower() if a.parent else ""
+            is_active = (
+                "active" in classes
+                or "active" in parent_cls
+                or a.get("aria-selected") == "true"
+                or a.get("aria-current") in ("true", "page")
+            )
+            row_items.append({"title": title, "url": clean_href, "active": is_active})
+
+        if len(row_items) >= 2:
+            sig = tuple(item["url"] for item in row_items)
+            if sig not in seen_row_sigs:
+                seen_row_sigs.add(sig)
+                rows.append(row_items)
+
+    return rows
+
+
+def page_has_downloadables(html_text: str) -> bool:
+    """Return True if a Moodle course/tab HTML contains at least one downloadable resource or Page."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    scope = soup.select_one("#region-main, main, .course-content") or soup
+    return bool(
+        scope.select_one(
+            'a[href*="/mod/resource/view.php"], '
+            'a[href*="/pluginfile.php/"], '
+            'a[href*="/mod/folder/view.php"], '
+            'a[href*="/mod/page/view.php"]'
+        )
+    )
+
+
+def select_course_tab(
+    session: requests.Session,
+    course: dict,
+    initial_stack: list[tuple[str, str, int]] | None = None,
+    page_cache: dict[str, str] | None = None,
+    visible_cache: dict[tuple[str, int], list[dict]] | None = None,
+) -> tuple[str, list[tuple[str, str, int]] | None] | object:
+    """
+    If a course uses nested tabs (Moodle onetopic format), let the user navigate
+    them like folders (index / cd .. / Enter / back / exit).
+    - Hides empty leaf tabs that have neither sub-tabs nor downloadable files.
+    - Disables Enter while inside a tab that still has sub-tabs.
+    Returns (chosen_url, stack) for tabbed courses, (course['url'], None) for normal
+    courses, or BACK to return to course selection.
+    """
+    if page_cache is None:
+        page_cache = {}
+    if visible_cache is None:
+        visible_cache = {}
+
+    def fetch_html(url: str) -> str:
+        if url not in page_cache:
+            r = session.get(url, timeout=25)
+            if "/login/" in r.url:
+                raise SystemExit("  ✗ Session expired. Please re-run the script to log in again.")
+            page_cache[url] = r.text
+        return page_cache[url]
+
+    def get_visible_tabs(current_url: str, depth: int) -> list[dict]:
+        key = (current_url, depth)
+        if key in visible_cache:
+            return visible_cache[key]
+        html = fetch_html(current_url)
+        rows = extract_course_tab_rows(html, current_url)
+        raw_row = rows[depth] if depth < len(rows) else []
+        kept: list[dict] = []
+        for tab in raw_row:
+            tab_html = fetch_html(tab["url"])
+            sub_rows = extract_course_tab_rows(tab_html, tab["url"])
+            if len(sub_rows) > depth + 1 or page_has_downloadables(tab_html):
+                kept.append(tab)
+        visible_cache[key] = kept
+        return kept
+
+    root_html = fetch_html(course["url"])
+    root_rows = extract_course_tab_rows(root_html, course["url"])
+    if not root_rows:
+        return course["url"], None
+
+    # Preserve navigation stack when returning with 'back' from Load Mode
+    stack: list[tuple[str, str, int]] = (
+        list(initial_stack) if initial_stack else [(course["fullname"], course["url"], 0)]
+    )
+
+    while True:
+        _, current_url, depth = stack[-1]
+        active_row = get_visible_tabs(current_url, depth)
+        breadcrumb = " / ".join(name for name, _, _ in stack)
+
+        print_header("Course Sections (tabbed course)")
+        print(f"│  Current: {breadcrumb}")
+        print("│")
+        if active_row:
+            for i, tab in enumerate(active_row, start=1):
+                mark = " *" if tab["active"] else ""
+                print(f"│  [{i}] {tab['title']}/{mark}")
+            print("│")
+            print("│  index = open tab/folder | cd .. = parent tab")
+            print("│  courses = courses       | exit  = quit")
+        else:
+            print("│  (no sub-tabs inside this section)")
+            print("│")
+            print("│  Enter = load files here | cd .. = parent tab")
+            print("│  courses = courses       | exit  = quit")
+        print_footer()
+
+        raw = ask_input("  > Section: ")
+        if raw.lower() in ("cd ..", "cd.."):
+            if len(stack) > 1:
+                stack.pop()
+            else:
+                print("  ! Already at top level of the course.")
+            continue
+        if raw == "":
+            if active_row:
+                print("  ! This section has sub-tabs. Open one first to load its files.")
+                continue
+            return current_url, stack
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(active_row):
+                chosen = active_row[idx - 1]
+                stack.append((chosen["title"], chosen["url"], depth + 1))
+                continue
+            print(f"  ! Enter 1-{len(active_row)}, 'cd ..', 'courses', or 'exit'.")
+            continue
+        print("  ! Invalid input. Enter a number, 'cd ..', 'courses', or 'exit'.")
+
+
 def post_download_menu() -> str | object:
     print_header("Next Step")
     print("│  [1] Choose another load mode")
@@ -961,7 +1206,7 @@ def post_download_menu() -> str | object:
     print_footer()
 
     while True:
-        choice = ask_input("  > Option (1-2, back, exit): ", allow_back=True)
+        choice = ask_input("  > Option (1-2, back, courses, exit): ", allow_back=True)
         if choice is BACK:
             return BACK
         if choice in ("1", "2"):
@@ -981,108 +1226,132 @@ def main() -> None:
 
         while True:
             course = select_course(courses)
+            tab_stack: list[tuple[str, str, int]] | None = None
+            tab_page_cache: dict[str, str] = {}
+            tab_visible_cache: dict[tuple[str, int], list[dict]] = {}
+            mode_cache: dict[tuple[str, int | None, bool], list[dict]] = {}
 
-            mode_cache: dict[tuple[int | None, bool], list[dict]] = {}
-            last_mode: tuple[int | None, bool, bool] | None = None
-            reuse_last_mode = False
-
-            while True:
-                if reuse_last_mode and last_mode is not None:
-                    last_n, resolve_meta, _ = last_mode
-                    auto_download_all = False
-                    reuse_last_mode = False
-                else:
-                    mode_choice = select_load_mode()
-                    if mode_choice is BACK:
-                        break
-                    last_mode = mode_choice
-                    last_n, resolve_meta, auto_download_all = mode_choice
-
-                mode_key = (last_n, resolve_meta)
-                if mode_key not in mode_cache:
-                    print(f"\n  ↻ Scanning '{course['fullname']}'...")
-                    mode_cache[mode_key] = fetch_course_files(
+            try:
+                while True:
+                    tab_res = select_course_tab(
                         session,
-                        course["url"],
-                        last_n_sections=last_n,
-                        resolve_metadata=resolve_meta,
+                        course,
+                        initial_stack=tab_stack,
+                        page_cache=tab_page_cache,
+                        visible_cache=tab_visible_cache,
                     )
-                else:
-                    print("\n  ✓ Using cached list.")
+                    if tab_res is BACK:
+                        break
+                    target_course_url, tab_stack = tab_res
 
-                shown_files = mode_cache[mode_key]
-                if not shown_files:
-                    print("  ! No downloadable files found.")
-                    continue
+                    last_mode: tuple[int | None, bool, bool] | None = None
+                    reuse_last_mode = False
+                    go_back_to_courses = False
 
-                if auto_download_all:
-                    if last_n == 1:
-                        sec_title = shown_files[-1]["section"]
-                        print_header(f"Last Section: {sec_title} ({len(shown_files)} file(s))")
-                        indexed = sorted(shown_files, key=lambda x: x["filename"].lower())
-                        for idx, f in enumerate(indexed, start=1):
-                            print(f"│  {idx:>2}. {f['filename']}")
-                        print_footer()
-                    else:
-                        indexed, _ = display_files_grouped(shown_files)
-                    picks = list(range(1, len(indexed) + 1))
-                else:
-                    indexed, section_map = display_files_grouped(shown_files)
-                    picks = prompt_file_selection(len(indexed), section_map)
-                    if picks is BACK:
-                        continue
+                    while True:
+                        if reuse_last_mode and last_mode is not None:
+                            last_n, resolve_meta, _ = last_mode
+                            auto_download_all = False
+                            reuse_last_mode = False
+                        else:
+                            mode_choice = select_load_mode()
+                            if mode_choice is BACK:
+                                if tab_stack is None:
+                                    go_back_to_courses = True
+                                break
+                            last_mode = mode_choice
+                            last_n, resolve_meta, auto_download_all = mode_choice
 
-                dest_dir = select_destination_dir(WORK_DIR)
-                if dest_dir is BACK:
-                    # Return to file selection for interactive modes, or Load Mode for auto-select
-                    if not auto_download_all:
-                        reuse_last_mode = True
-                    continue
+                        mode_key = (target_course_url, last_n, resolve_meta)
+                        if mode_key not in mode_cache:
+                            print(f"\n  ↻ Scanning '{course['fullname']}'...")
+                            mode_cache[mode_key] = fetch_course_files(
+                                session,
+                                target_course_url,
+                                last_n_sections=last_n,
+                                resolve_metadata=resolve_meta,
+                            )
+                        else:
+                            print("\n  ✓ Using cached list.")
 
-                print(f"\n  ↻ Processing {len(picks)} file(s) → '{dest_dir}'\n")
-                ok_count = 0
-                skip_count = 0
-                fail_count = 0
-
-                for n in picks:
-                    item = indexed[n - 1]
-                    orig_url = item["fileurl"]
-                    fname = item["filename"]
-                    dl_url = orig_url
-
-                    if not item.get("resolved", True):
-                        fname, _, dl_url, is_real = resolve_resource_metadata(
-                            session, orig_url, fname
-                        )
-                        if not is_real:
-                            print(f"  - SKIP  {item['filename']} (not a downloadable file)")
-                            skip_count += 1
+                        shown_files = mode_cache[mode_key]
+                        if not shown_files:
+                            print("  ! No downloadable files found.")
                             continue
 
-                    target = dest_dir / fname
-                    if target.exists():
-                        print(f"  - SKIP  {fname} (already exists)")
-                        skip_count += 1
-                        continue
+                        if auto_download_all:
+                            if last_n == 1:
+                                sec_title = shown_files[-1]["section"]
+                                print_header(f"Last Section: {sec_title} ({len(shown_files)} file(s))")
+                                indexed = sorted(shown_files, key=lambda x: x["filename"].lower())
+                                for idx, f in enumerate(indexed, start=1):
+                                    print(f"│  {idx:>2}. {f['filename']}")
+                                print_footer()
+                            else:
+                                indexed, _ = display_files_grouped(shown_files)
+                            picks = list(range(1, len(indexed) + 1))
+                        else:
+                            indexed, section_map = display_files_grouped(shown_files)
+                            picks = prompt_file_selection(len(indexed), section_map)
+                            if picks is BACK:
+                                continue
 
-                    try:
-                        saved_path = download_file(session, dl_url, target)
-                        size_kb = saved_path.stat().st_size / 1024.0
-                        print(f"  ✓ OK    {saved_path.name} ({size_kb:.1f} KB)")
-                        ok_count += 1
-                    except Exception as e:
-                        print(f"  ✗ FAIL  {fname}: {e}")
-                        fail_count += 1
+                        dest_dir = select_destination_dir(WORK_DIR)
+                        if dest_dir is BACK:
+                            if not auto_download_all:
+                                reuse_last_mode = True
+                            continue
 
-                print(f"\n  Summary: {ok_count} downloaded, {skip_count} skipped, {fail_count} failed.")
+                        print(f"\n  ↻ Processing {len(picks)} file(s) → '{dest_dir}'\n")
+                        ok_count = 0
+                        skip_count = 0
+                        fail_count = 0
 
-                action = post_download_menu()
-                if action is BACK:
-                    reuse_last_mode = True
-                elif action == "1":
-                    continue
-                elif action == "2":
-                    break
+                        for n in picks:
+                            item = indexed[n - 1]
+                            orig_url = item["fileurl"]
+                            fname = item["filename"]
+                            dl_url = orig_url
+
+                            if not item.get("resolved", True):
+                                fname, _, dl_url, is_real = resolve_resource_metadata(
+                                    session, orig_url, fname
+                                )
+                                if not is_real:
+                                    print(f"  - SKIP  {item['filename']} (not a downloadable file)")
+                                    skip_count += 1
+                                    continue
+
+                            target = dest_dir / fname
+                            if target.exists():
+                                print(f"  - SKIP  {fname} (already exists)")
+                                skip_count += 1
+                                continue
+
+                            try:
+                                saved_path = download_file(session, dl_url, target)
+                                size_kb = saved_path.stat().st_size / 1024.0
+                                print(f"  ✓ OK    {saved_path.name} ({size_kb:.1f} KB)")
+                                ok_count += 1
+                            except Exception as e:
+                                print(f"  ✗ FAIL  {fname}: {e}")
+                                fail_count += 1
+
+                        print(f"\n  Summary: {ok_count} downloaded, {skip_count} skipped, {fail_count} failed.")
+
+                        action = post_download_menu()
+                        if action is BACK:
+                            reuse_last_mode = True
+                        elif action == "1":
+                            continue
+                        elif action == "2":
+                            go_back_to_courses = True
+                            break
+
+                    if go_back_to_courses:
+                        break
+            except GoToCourses:
+                continue
     except (KeyboardInterrupt, EOFError):
         print("\n\n  Interrupted. Goodbye!")
 
