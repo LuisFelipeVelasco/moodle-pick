@@ -181,17 +181,53 @@ class IrACursos(Exception):
 
 # ── Utilidades de interfaz en consola ─────────────────────────────────────────
 
+def _habilitar_colores_ansi() -> bool:
+    """Habilita colores ANSI en Windows, macOS y Linux (respeta NO_COLOR y salidas redirigidas)."""
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return False
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            modo = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(modo)):
+                return bool(kernel32.SetConsoleMode(handle, modo.value | 0x0004))
+        except Exception:
+            return False
+    return True
+
+
+_USAR_COLORES = _habilitar_colores_ansi()
+_ROJO = "\033[31m" if _USAR_COLORES else ""
+_VERDE = "\033[32m" if _USAR_COLORES else ""
+_BLANCO_NEGRITA = "\033[1;37m" if _USAR_COLORES else ""
+_RESET = "\033[0m" if _USAR_COLORES else ""
+
+
+def c_rojo(texto: str) -> str:
+    return f"{_ROJO}{texto}{_RESET}" if _ROJO else texto
+
+
+def c_verde(texto: str) -> str:
+    return f"{_VERDE}{texto}{_RESET}" if _VERDE else texto
+
+
+def c_opcion(texto: str) -> str:
+    return f"{_BLANCO_NEGRITA}{texto}{_RESET}" if _BLANCO_NEGRITA else texto
+
+
 def imprimir_encabezado(titulo: str) -> None:
     print(f"\n┌─ {titulo}")
     print("│")
 
 
 def imprimir_pie(*opciones: str) -> None:
-    # Cierra la caja y muestra las opciones repetidas una sola vez fuera de ella
+    # Cierra la caja y muestra las opciones repetidas una sola vez en blanco negrita fuera de ella
     print("└─────────────────────────────────────────")
     barra = " | ".join(op for op in opciones if op)
     if barra:
-        print(f"  {barra}")
+        print(c_opcion(f"  {barra}"))
 
 
 def pedir_entrada(
@@ -379,7 +415,7 @@ def cargar_configuracion(ruta: Path) -> dict:
         if not isinstance(crudo, dict):
             return config
     except Exception:
-        print(f"  ! No se pudo leer '{ruta.name}' — usando valores por defecto.")
+        print(c_rojo(f"  ! No se pudo leer '{ruta.name}' — usando valores por defecto."))
         return config
 
     creds = crudo.get("credenciales")
@@ -457,7 +493,7 @@ def validar_url_moodle(sesion: requests.Session, url: str) -> tuple[str | None, 
     url_limpia = str(url or "").strip().rstrip("/")
     analizada = urlparse(url_limpia)
     if analizada.scheme not in ("http", "https") or not analizada.netloc:
-        print("  ! La URL debe comenzar con http:// o https://")
+        print(c_rojo("  ! La URL debe comenzar con http:// o https://"))
         return None, ""
 
     # Quita sufijos comunes por si el usuario pegó la URL completa desde el navegador
@@ -493,7 +529,7 @@ def validar_url_moodle(sesion: requests.Session, url: str) -> tuple[str | None, 
         except Exception as e:
             ultimo_error = f"No se pudo conectar a '{url_login}': {e}"
 
-    print(f"  ! {ultimo_error or 'URL de Moodle no válida.'}")
+    print(c_rojo(f"  ! {ultimo_error or 'URL de Moodle no válida.'}"))
     return None, ""
 
 
@@ -527,7 +563,7 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
         url_valida, token_login = validar_url_moodle(sesion, url_candidata)
         if url_valida:
             URL_BASE = url_valida
-            print(f"  ✓ Conectado a Moodle: {URL_BASE}")
+            print(c_verde(f"  ✓ Conectado a Moodle: {URL_BASE}"))
             break
         url_candidata = None
 
@@ -543,7 +579,7 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
             while not usuario:
                 usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
                 if not usuario:
-                    print("  ! El usuario no puede estar vacío.")
+                    print(c_rojo("  ! El usuario no puede estar vacío."))
             contrasena = contrasena_cfg if contrasena_cfg is not None else pedir_contrasena("  > Contraseña (oculta): ")
             primer_intento = False
         else:
@@ -552,7 +588,7 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
             while not usuario:
                 usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
                 if not usuario:
-                    print("  ! El usuario no puede estar vacío.")
+                    print(c_rojo("  ! El usuario no puede estar vacío."))
             contrasena = pedir_contrasena("  > Contraseña (oculta): ")
 
         try:
@@ -563,23 +599,23 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
                 allow_redirects=True,
             )
         except Exception as e:
-            print(f"  ✗ Error de conexión al iniciar sesión: {e}")
+            print(c_rojo(f"  ✗ Error de conexión al iniciar sesión: {e}"))
             continue
 
         resp_minusc = resp.text.lower()
         if "/login/" in resp.url or "loginerrors" in resp_minusc or "invalidlogin" in resp_minusc:
-            print("  ✗ Inicio de sesión fallido. Verifica usuario y contraseña.")
+            print(c_rojo("  ✗ Inicio de sesión fallido. Verifica usuario y contraseña."))
             continue
 
         try:
             pagina_cursos = sesion.get(f"{URL_BASE}/my/courses.php", timeout=25, allow_redirects=True)
         except Exception as e:
-            print(f"  ✗ Error al verificar la sesión: {e}")
+            print(c_rojo(f"  ✗ Error al verificar la sesión: {e}"))
             continue
 
         pc_minusc = pagina_cursos.text.lower()
         if "/login/" in pagina_cursos.url or "logout.php?sesskey=" not in pc_minusc or "notloggedin" in pc_minusc:
-            print("  ✗ Inicio de sesión fallido. Verifica usuario y contraseña.")
+            print(c_rojo("  ✗ Inicio de sesión fallido. Verifica usuario y contraseña."))
             continue
 
         coincidencia = (
@@ -589,10 +625,10 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
         )
         sesskey = coincidencia.group(1) if coincidencia else ""
         if not sesskey:
-            print("  ✗ No se pudo verificar la clave de sesión de Moodle.")
+            print(c_rojo("  ✗ No se pudo verificar la clave de sesión de Moodle."))
             continue
 
-        print("  ✓ Inicio de sesión exitoso.")
+        print(c_verde("  ✓ Inicio de sesión exitoso."))
         return sesion, sesskey, pagina_cursos.text
 
 
@@ -946,7 +982,7 @@ def obtener_archivos_curso(
                 el["fecha_sec"] = fecha_sondeo
 
     crudos = [el for _, elems in por_seccion for el in elems]
-    print(f"  ✓ Cargados {len(crudos)} recurso(s) (modo rápido).")
+    print(c_verde(f"  ✓ Cargados {len(crudos)} recurso(s) (modo rápido)."))
     return [
         {
             "nombre": limpiar_nombre(el["etiqueta"], 120),
@@ -1430,7 +1466,7 @@ def seleccionar_curso(
             return "cursos"
         if opcion.isdigit() and 1 <= int(opcion) <= len(cursos):
             return cursos[int(opcion) - 1]
-        print(f"  ! Escribe un número entre 1 y {len(cursos)}.")
+        print(c_rojo(f"  ! Escribe un número entre 1 y {len(cursos)}."))
 
 
 def mostrar_archivos_agrupados(archivos: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
@@ -1558,7 +1594,7 @@ def pedir_seleccion_archivos(
         op_ext,
     )
     barra_nav = " | ".join(x for x in (op_cd, op_atras, "cursos = cursos", "salir = terminar") if x)
-    print(f"  {barra_nav}")
+    print(c_opcion(f"  {barra_nav}"))
 
     while True:
         crudo = pedir_entrada("  > Elegir: ", permitir_atras=(en_vista_previa and permitir_atras))
@@ -1572,26 +1608,26 @@ def pedir_seleccion_archivos(
         m_ext = re.match(r"^e\s+-(.*)$", crudo, flags=re.I)
         if m_ext:
             if en_vista_previa:
-                print("  ! Las extensiones ya se muestran en esta vista.")
+                print(c_rojo("  ! Las extensiones ya se muestran en esta vista."))
                 continue
             expr = m_ext.group(1).strip()
             if not expr:
-                print("  ! Indica elementos después de 'e -' (ej. e -1, e -1-3, e -a, e -3..).")
+                print(c_rojo("  ! Indica elementos después de 'e -' (ej. e -1, e -1-3, e -a, e -3..)."))
                 continue
             elegidos, errores = interpretar_seleccion(expr, max_idx, mapa_secciones)
             for err in errores:
-                print(f"  ! Ignorado: {err}")
+                print(c_rojo(f"  ! Ignorado: {err}"))
             if elegidos:
                 return ("ext", elegidos)
-            print("  ! Ningún elemento válido tras 'e -'.")
+            print(c_rojo("  ! Ningún elemento válido tras 'e -'."))
             continue
 
         elegidos, errores = interpretar_seleccion(crudo, max_idx, mapa_secciones)
         for err in errores:
-            print(f"  ! Ignorado: {err}")
+            print(c_rojo(f"  ! Ignorado: {err}"))
         if elegidos:
             return elegidos
-        print("  ! Selección inválida.")
+        print(c_rojo("  ! Selección inválida."))
 
 
 def seleccionar_carpeta_destino(
@@ -1640,7 +1676,7 @@ def seleccionar_carpeta_destino(
         if permitir_cursos:
             nav_partes.append("cursos = cursos")
         nav_partes.append("salir = terminar")
-        print(f"  {' | '.join(nav_partes)}")
+        print(c_opcion(f"  {' | '.join(nav_partes)}"))
 
         prompt = f"  > Carpeta (1-{len(subcarpetas)}): " if subcarpetas else "  > Carpeta: "
         crudo = pedir_entrada(prompt, permitir_atras=True, permitir_cursos=permitir_cursos)
@@ -1650,7 +1686,7 @@ def seleccionar_carpeta_destino(
             return None
         if re.fullmatch(r"cd\s*\.\.[\\/]*", crudo.lower()):
             if actual.parent == actual:
-                print("  ! Ya estás en la raíz del sistema.")
+                print(c_rojo("  ! Ya estás en la raíz del sistema."))
             else:
                 actual = actual.parent
             continue
@@ -1661,16 +1697,16 @@ def seleccionar_carpeta_destino(
             if 1 <= idx <= len(subcarpetas):
                 actual = subcarpetas[idx - 1]
                 continue
-            print(f"  ! No existe la subcarpeta [{idx}].")
+            print(c_rojo(f"  ! No existe la subcarpeta [{idx}]."))
             continue
 
         rel = limpiar_ruta_relativa(crudo)
         if str(rel) == ".":
-            print("  ! Escribe un nombre de carpeta válido.")
+            print(c_rojo("  ! Escribe un nombre de carpeta válido."))
             continue
         objetivo = actual / rel
         if objetivo.exists() and objetivo.is_file():
-            print(f"  ! '{objetivo.name}' es un archivo. Elige otro nombre.")
+            print(c_rojo(f"  ! '{objetivo.name}' es un archivo. Elige otro nombre."))
             continue
         actual = objetivo
 
@@ -1816,18 +1852,18 @@ def seleccionar_pestana_curso(
             if len(pila) > 1:
                 pila.pop()
             else:
-                print("  ! Ya estás en el nivel superior del curso.")
+                print(c_rojo("  ! Ya estás en el nivel superior del curso."))
             continue
         if crudo.isdigit() and 1 <= int(crudo) <= len(fila_activa):
             elegida = fila_activa[int(crudo) - 1]
             pila.append((elegida["titulo"], elegida["url"], nivel + 1))
             continue
-        print("  ! Entrada inválida.")
+        print(c_rojo("  ! Entrada inválida."))
 
 
 def abrir_carpeta(ruta: Path) -> None:
     if not ruta.exists():
-        print(f"  ! La carpeta no existe (no se guardaron archivos): {ruta}")
+        print(c_rojo(f"  ! La carpeta no existe (no se guardaron archivos): {ruta}"))
         return
     try:
         if sys.platform.startswith("win") and hasattr(os, "startfile"):
@@ -1842,13 +1878,13 @@ def abrir_carpeta(ruta: Path) -> None:
                 or (["gio", "open"] if shutil.which("gio") else None)
             )
             if abridor is None:
-                print(f"  ! No se detectó un gestor de archivos gráfico en este sistema. Ruta: {ruta}")
+                print(c_rojo(f"  ! No se detectó un gestor de archivos gráfico en este sistema. Ruta: {ruta}"))
                 return
             cmd = [*abridor, str(ruta)] if isinstance(abridor, list) else [abridor, str(ruta)]
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"  ✓ Carpeta abierta: {ruta}")
+        print(c_verde(f"  ✓ Carpeta abierta: {ruta}"))
     except Exception as e:
-        print(f"  ✗ No se pudo abrir la carpeta: {e}")
+        print(c_rojo(f"  ✗ No se pudo abrir la carpeta: {e}"))
 
 
 # ── Menú interactivo de -config ───────────────────────────────────────────────
@@ -1877,7 +1913,7 @@ def configurar_raiz_curso(
             if cursos_extra is None:
                 cursos_extra = cargar_cursos_extra(cursos, sesion, sesskey, html_cursos)
             if not cursos_extra:
-                print("  ! No se encontraron cursos adicionales.")
+                print(c_rojo("  ! No se encontraron cursos adicionales."))
                 continue
             mostrando_mas = True
             continue
@@ -1901,11 +1937,11 @@ def configurar_raiz_curso(
         if elegida is None:
             config["cursos"].pop(curso_sel["nombre"], None)
             guardar_configuracion(RUTA_CONFIG, config)
-            print(f"  ✓ Raíz eliminada para '{curso_sel['nombre']}'.")
+            print(c_verde(f"  ✓ Raíz eliminada para '{curso_sel['nombre']}'."))
             continue
         config["cursos"][curso_sel["nombre"]] = str(elegida)
         guardar_configuracion(RUTA_CONFIG, config)
-        print(f"  ✓ Carpeta raíz guardada para '{curso_sel['nombre']}': {elegida}")
+        print(c_verde(f"  ✓ Carpeta raíz guardada para '{curso_sel['nombre']}': {elegida}"))
 
 
 def _enmascarar_secreto(valor: str | None) -> str:
@@ -1927,26 +1963,26 @@ def _menu_editar_credenciales(config: dict) -> bool:
         if opcion is ATRAS:
             return cambio
         if opcion == "1":
-            print("  none = borrar | Enter = mantener | atras = menú | salir = terminar")
+            print(c_opcion("  none = borrar | Enter = mantener | atras = menú | salir = terminar"))
             val = pedir_entrada("  > Nuevo usuario: ", permitir_atras=True, permitir_cursos=False)
             if val is ATRAS or val == "":
                 continue
             config["credenciales"]["usuario"] = None if val.lower() == "none" else val
             guardar_configuracion(RUTA_CONFIG, config)
             cambio = True
-            print("  ✓ Usuario actualizado.")
+            print(c_verde("  ✓ Usuario actualizado."))
             continue
         if opcion == "2":
-            print("  none = borrar | Enter = mantener | salir = terminar")
+            print(c_opcion("  none = borrar | Enter = mantener | salir = terminar"))
             val = pedir_contrasena("  > Nueva contraseña (oculta): ")
             if val == "":
                 continue
             config["credenciales"]["contrasena"] = None if val.strip().lower() == "none" else val
             guardar_configuracion(RUTA_CONFIG, config)
             cambio = True
-            print("  ✓ Contraseña actualizada.")
+            print(c_verde("  ✓ Contraseña actualizada."))
             continue
-        print("  ! Escribe 1 o 2.")
+        print(c_rojo("  ! Escribe 1 o 2."))
 
 
 def _menu_editar_defaults(config: dict) -> bool:
@@ -1967,7 +2003,7 @@ def _menu_editar_defaults(config: dict) -> bool:
         if opcion is ATRAS:
             return cambio_url
         if opcion == "1":
-            print("  none = borrar | Enter = mantener | atras = menú | salir = terminar")
+            print(c_opcion("  none = borrar | Enter = mantener | atras = menú | salir = terminar"))
             val = pedir_entrada("  > Nueva url_base: ", permitir_atras=True, permitir_cursos=False)
             if val is ATRAS or val == "":
                 continue
@@ -1977,15 +2013,15 @@ def _menu_editar_defaults(config: dict) -> bool:
                 limpia = val.strip().rstrip("/")
                 analizada = urlparse(limpia)
                 if analizada.scheme not in ("http", "https") or not analizada.netloc:
-                    print("  ! La URL debe comenzar con http:// o https://")
+                    print(c_rojo("  ! La URL debe comenzar con http:// o https://"))
                     continue
                 dflt["url_base"] = limpia
             guardar_configuracion(RUTA_CONFIG, config)
             cambio_url = True
-            print("  ✓ url_base actualizada.")
+            print(c_verde("  ✓ url_base actualizada."))
             continue
         if opcion == "2":
-            print("  none = directorio actual | Enter = mantener | atras = menú | salir = terminar")
+            print(c_opcion("  none = directorio actual | Enter = mantener | atras = menú | salir = terminar"))
             val = pedir_entrada("  > Nueva carpeta_raiz: ", permitir_atras=True, permitir_cursos=False)
             if val is ATRAS or val == "":
                 continue
@@ -1994,15 +2030,15 @@ def _menu_editar_defaults(config: dict) -> bool:
             else:
                 resuelta = validar_ruta_carpeta(val)
                 if resuelta is None:
-                    print(f"  ! Ruta inválida (o apunta a un archivo): '{val}'")
+                    print(c_rojo(f"  ! Ruta inválida (o apunta a un archivo): '{val}'"))
                     continue
                 dflt["carpeta_raiz"] = str(resuelta)
             guardar_configuracion(RUTA_CONFIG, config)
             aplicar_config_ejecucion(config)
-            print("  ✓ carpeta_raiz actualizada.")
+            print(c_verde("  ✓ carpeta_raiz actualizada."))
             continue
         if opcion == "3":
-            print("  0 = secuencial | none = 0 | Enter = mantener | atras = menú | salir = terminar")
+            print(c_opcion("  0 = secuencial | none = 0 | Enter = mantener | atras = menú | salir = terminar"))
             val = pedir_entrada("  > Nuevos hilos (>= 0): ", permitir_atras=True, permitir_cursos=False)
             if val is ATRAS or val == "":
                 continue
@@ -2011,13 +2047,13 @@ def _menu_editar_defaults(config: dict) -> bool:
             elif val.isdigit():
                 dflt["hilos"] = int(val)
             else:
-                print("  ! Escribe un entero mayor o igual a 0 (0, 1, 6, ...).")
+                print(c_rojo("  ! Escribe un entero mayor o igual a 0 (0, 1, 6, ...)."))
                 continue
             guardar_configuracion(RUTA_CONFIG, config)
             aplicar_config_ejecucion(config)
-            print(f"  ✓ hilos actualizado a {dflt['hilos']}.")
+            print(c_verde(f"  ✓ hilos actualizado a {dflt['hilos']}."))
             continue
-        print("  ! Escribe 1, 2 o 3.")
+        print(c_rojo("  ! Escribe 1, 2 o 3."))
 
 
 def menu_configuracion(config: dict) -> None:
@@ -2063,13 +2099,13 @@ def menu_configuracion(config: dict) -> None:
                     sesion, sesskey, html_cursos = crear_sesion(config)
                     cursos = obtener_cursos_actuales(sesion, sesskey, html_precargado=html_cursos)
                     if not cursos:
-                        print("  ✗ No se encontraron cursos.")
+                        print(c_rojo("  ✗ No se encontraron cursos."))
                         continue
                 cursos_extra = configurar_raiz_curso(
                     config, cursos, sesion, sesskey, html_cursos, cursos_extra
                 )
                 continue
-            print("  ! Escribe 1, 2 o 3.")
+            print(c_rojo("  ! Escribe 1, 2 o 3."))
     except (KeyboardInterrupt, EOFError):
         print("\n\n  Interrumpido. ¡Hasta luego!")
     finally:
@@ -2088,7 +2124,7 @@ def menu_siguiente_paso(dir_destino: Path) -> object:
         if opcion == "1":
             abrir_carpeta(dir_destino)
             continue
-        print("  ! Escribe 1.")
+        print(c_rojo("  ! Escribe 1."))
 
 
 # ── Flujo principal de descarga ───────────────────────────────────────────────
@@ -2203,13 +2239,13 @@ def _descargar_elementos_elegidos(
     ok = omitidos = fallos = 0
     for estado, msg in ejecutar_en_paralelo(_procesar_uno, elegidos):
         if estado == "ok":
-            print(f"  ✓ OK      {msg}")
+            print(c_verde(f"  ✓ OK      {msg}"))
             ok += 1
         elif estado == "skip":
             print(f"  - OMITIDO {msg}")
             omitidos += 1
         else:
-            print(f"  ✗ FALLO   {msg}")
+            print(c_rojo(f"  ✗ FALLO   {msg}"))
             fallos += 1
     return ok, omitidos, fallos
 
@@ -2237,7 +2273,7 @@ def principal() -> None:
 
         cursos = obtener_cursos_actuales(sesion, sesskey, html_precargado=html_cursos)
         if not cursos:
-            print("  ✗ No se encontraron cursos.")
+            print(c_rojo("  ✗ No se encontraron cursos."))
             return
 
         mostrando_mas = False
@@ -2248,7 +2284,7 @@ def principal() -> None:
                 if cursos_extra is None:
                     cursos_extra = cargar_cursos_extra(cursos, sesion, sesskey, html_cursos)
                 if not cursos_extra:
-                    print("  ! No se encontraron cursos adicionales.")
+                    print(c_rojo("  ! No se encontraron cursos adicionales."))
                     continue
                 mostrando_mas = True
                 continue
@@ -2283,11 +2319,11 @@ def principal() -> None:
                             html_precargado=cache_paginas_tabs.get(url_objetivo),
                         )
                     else:
-                        print("\n  ✓ Usando lista en caché.")
+                        print(c_verde("\n  ✓ Usando lista en caché."))
 
                     todos_archivos = cache_archivos_pagina[url_objetivo]
                     if not todos_archivos:
-                        print("  ! No se encontraron archivos descargables en esta página.")
+                        print(c_rojo("  ! No se encontraron archivos descargables en esta página."))
                         if pila_tabs is None:
                             break
                         if len(pila_tabs) > 1:
@@ -2362,7 +2398,7 @@ def principal() -> None:
                                     if not indexados[n - 1].get("_invalido", False)
                                 ]
                                 if not subconjunto:
-                                    print("  ! Ninguno de los elementos elegidos es descargable.")
+                                    print(c_rojo("  ! Ninguno de los elementos elegidos es descargable."))
                                     continue
                                 vista_previa = subconjunto
                                 continue
