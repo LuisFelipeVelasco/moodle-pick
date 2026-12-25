@@ -217,3 +217,113 @@ def ask_password(prompt: str) -> str:
     return val
 
 
+# ── String, path, and date sanitizers ─────────────────────────────────────────
+
+def clean_name(name: str | None, max_len: int = 100) -> str:
+    # Normalize macOS NFD decomposed accents to NFC so names match consistently on all OSes
+    raw = unicodedata.normalize("NFC", str(name or ""))
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip(" .")
+    if not cleaned:
+        return "untitled"
+
+    # Only treat a trailing '.ext' (1-10 alphanumeric chars, no spaces) as a real file extension;
+    # otherwise titles like "SESIÓN 1.2 PUNTO DE EQUILIBRIO" would lose everything after "1".
+    m_ext = re.search(r"(\.[A-Za-z0-9]{1,10})$", cleaned)
+    if m_ext and cleaned[: m_ext.start()].strip(" ."):
+        stem = cleaned[: m_ext.start()].strip(" .")
+        suffix = m_ext.group(1)
+    else:
+        stem = cleaned
+        suffix = ""
+
+    # Windows checks the token before the first dot against reserved device names (e.g. "CON.1.pdf")
+    if stem.split(".", 1)[0].strip().upper() in _WIN_RESERVED:
+        stem = f"_{stem}"
+
+    budget = max(1, max_len - len(suffix))
+    stem = stem[:budget].rstrip(" .") or "untitled"
+
+    # Linux (ext4) and macOS (APFS) cap filenames at 255 UTF-8 bytes (multi-byte accents/emojis)
+    max_stem_bytes = max(16, 240 - len(suffix.encode("utf-8")))
+    while len(stem.encode("utf-8")) > max_stem_bytes and len(stem) > 1:
+        stem = stem[:-1].rstrip(" .") or "untitled"
+    return f"{stem}{suffix}"
+
+
+def clean_rel_path(raw: str) -> Path:
+    parts = [p for p in re.split(r"[\\/]+", str(raw or "").strip()) if p and p not in (".", "..")]
+    if not parts:
+        return Path(".")
+    return Path(*[clean_name(p, 80) for p in parts])
+
+
+def validate_folder_path(raw: str | None) -> Path | None:
+    """
+    Clean up a user-supplied folder path across Windows, macOS, and Linux (handling quotes
+    from 'Copy as path' or Finder/file-manager drag-and-drop) and reject invalid paths or files.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    text = unicodedata.normalize("NFC", raw.strip().strip('"').strip("'").strip())
+    if not text or re.search(r"[\x00-\x1f]", text):
+        return None
+
+    # On POSIX (Linux/macOS), Finder/terminal drag-and-drop often escapes spaces as '\ '
+    if not sys.platform.startswith("win") and "\\ " in text:
+        text = text.replace("\\ ", " ")
+
+    # Windows forbids < > : " | ? * anywhere after an optional drive prefix like "C:"
+    if sys.platform.startswith("win"):
+        tail = text[2:] if re.match(r"^[A-Za-z]:", text) else text
+        if re.search(r'[<>:"|?*]', tail):
+            return None
+    else:
+        # Even on Linux/macOS, reject obvious wildcard/redirection typos like * ? < > | "
+        if re.search(r'[<>"|?*]', text):
+            return None
+
+    try:
+        resolved = Path(text).expanduser().resolve()
+        if resolved.exists() and resolved.is_file():
+            return None
+        return resolved
+    except Exception:
+        return None
+
+
+def fix_mojibake(text: str) -> str:
+    # Some servers send UTF-8 filenames in HTTP headers decoded as Latin-1 ('SESIÃ“N' -> 'SESIÓN')
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
+
+def parse_http_date(header_val: str | None) -> datetime | None:
+    if not header_val:
+        return None
+    try:
+        dt = parsedate_to_datetime(header_val)
+        return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+    except Exception:
+        return None
+
+
+def fmt_date(dt: datetime | None, with_time: bool = False) -> str:
+    if not dt:
+        return "No date"
+    return dt.strftime("%Y-%m-%d %H:%M" if with_time else "%Y-%m-%d")
+
+
+def section_letter(index: int) -> str:
+    # 0 -> 'a', 25 -> 'z', 26 -> 'aa', etc.
+    chars = []
+    n = index
+    while True:
+        chars.append(chr(ord("a") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(chars))
+
+

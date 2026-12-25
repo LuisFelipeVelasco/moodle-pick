@@ -217,3 +217,113 @@ def pedir_contrasena(mensaje: str) -> str:
     return valor
 
 
+# ── Limpieza de nombres, rutas y fechas ───────────────────────────────────────
+
+def limpiar_nombre(nombre: str | None, max_largo: int = 100) -> str:
+    # Normaliza acentos descompuestos (NFD de macOS) a NFC para mantener consistencia en todo sistema
+    crudo = unicodedata.normalize("NFC", str(nombre or ""))
+    limpio = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", crudo).strip(" .")
+    if not limpio:
+        return "sin_titulo"
+
+    # Solo trata como extensión un '.ext' final corto y alfanumérico; así títulos como
+    # "SESIÓN 1.2 PUNTO DE EQUILIBRIO" no se parten por el punto del "1.2".
+    m_ext = re.search(r"(\.[A-Za-z0-9]{1,10})$", limpio)
+    if m_ext and limpio[: m_ext.start()].strip(" ."):
+        raiz = limpio[: m_ext.start()].strip(" .")
+        ext = m_ext.group(1)
+    else:
+        raiz = limpio
+        ext = ""
+
+    # Windows bloquea nombres reservados incluso con varios puntos (ej. "CON.1.pdf")
+    if raiz.split(".", 1)[0].strip().upper() in _RESERVADOS_WIN:
+        raiz = f"_{raiz}"
+
+    limite = max(1, max_largo - len(ext))
+    raiz = raiz[:limite].rstrip(" .") or "sin_titulo"
+
+    # Linux (ext4) y macOS (APFS) limitan cada nombre a 255 bytes UTF-8 (tildes/emojis ocupan varios bytes)
+    max_bytes_raiz = max(16, 240 - len(ext.encode("utf-8")))
+    while len(raiz.encode("utf-8")) > max_bytes_raiz and len(raiz) > 1:
+        raiz = raiz[:-1].rstrip(" .") or "sin_titulo"
+    return f"{raiz}{ext}"
+
+
+def limpiar_ruta_relativa(texto: str) -> Path:
+    partes = [p for p in re.split(r"[\\/]+", str(texto or "").strip()) if p and p not in (".", "..")]
+    if not partes:
+        return Path(".")
+    return Path(*[limpiar_nombre(p, 80) for p in partes])
+
+
+def validar_ruta_carpeta(crudo: str | None) -> Path | None:
+    """
+    Limpia una ruta en Windows, macOS o Linux (incluyendo comillas o espacios escapados al
+    arrastrar carpetas a la terminal) y descarta rutas inválidas o que apunten a un archivo.
+    """
+    if not crudo or not isinstance(crudo, str):
+        return None
+    texto = unicodedata.normalize("NFC", crudo.strip().strip('"').strip("'").strip())
+    if not texto or re.search(r"[\x00-\x1f]", texto):
+        return None
+
+    # En Linux/macOS, arrastrar una carpeta a la terminal suele escapar los espacios como '\ '
+    if not sys.platform.startswith("win") and "\\ " in texto:
+        texto = texto.replace("\\ ", " ")
+
+    # Windows prohíbe < > : " | ? * fuera del prefijo de unidad como "C:"
+    if sys.platform.startswith("win"):
+        cola = texto[2:] if re.match(r"^[A-Za-z]:", texto) else texto
+        if re.search(r'[<>:"|?*]', cola):
+            return None
+    else:
+        # En Linux/macOS se permiten ':' en carpetas, pero descartamos comodines obvios * ? < > | "
+        if re.search(r'[<>"|?*]', texto):
+            return None
+
+    try:
+        resuelta = Path(texto).expanduser().resolve()
+        if resuelta.exists() and resuelta.is_file():
+            return None
+        return resuelta
+    except Exception:
+        return None
+
+
+def corregir_codificacion(texto: str) -> str:
+    # Algunos servidores envían nombres UTF-8 interpretados como Latin-1 ('SESIÃ“N' -> 'SESIÓN')
+    try:
+        return texto.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return texto
+
+
+def interpretar_fecha_http(cabecera: str | None) -> datetime | None:
+    if not cabecera:
+        return None
+    try:
+        dt = parsedate_to_datetime(cabecera)
+        return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
+    except Exception:
+        return None
+
+
+def formatear_fecha(dt: datetime | None, con_hora: bool = False) -> str:
+    if not dt:
+        return "Sin fecha"
+    return dt.strftime("%Y-%m-%d %H:%M" if con_hora else "%Y-%m-%d")
+
+
+def letra_seccion(indice: int) -> str:
+    # 0 -> 'a', 25 -> 'z', 26 -> 'aa', etc.
+    caracteres = []
+    n = indice
+    while True:
+        caracteres.append(chr(ord("a") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(caracteres))
+
+
