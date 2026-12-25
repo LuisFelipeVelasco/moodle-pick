@@ -1395,3 +1395,459 @@ def descargar_archivo(sesion: requests.Session, url_archivo: str, destino: Path)
     raise RuntimeError("No se pudo resolver una URL descargable.")
 
 
+# ── Navegación de cursos, pestañas, archivos y carpetas ───────────────────────
+
+def seleccionar_curso(
+    cursos: list[dict],
+    mostrando_mas: bool = False,
+    raices_guardadas: dict[str, str] | None = None,
+    permitir_atras: bool = False,
+    prefijo_titulo: str = "Cursos",
+) -> dict | str | object:
+    subtitulo = "Todos / Otros semestres" if mostrando_mas else "Semestre actual"
+    imprimir_encabezado(f"{prefijo_titulo} — {subtitulo}")
+    for i, c in enumerate(cursos, start=1):
+        guardada = raices_guardadas.get(c["nombre"]) if raices_guardadas else None
+        sufijo = f"  → {guardada}" if guardada else ""
+        print(f"│  [{i}] {c['nombre']}{sufijo}")
+
+    op_alternar = "cursos = semestre actual" if mostrando_mas else "mas = otros cursos"
+    op_atras = "atras = menú" if permitir_atras else ""
+    imprimir_pie(op_alternar, op_atras, "salir = terminar")
+
+    while True:
+        opcion = pedir_entrada(
+            f"  > Curso (1-{len(cursos)}): ",
+            permitir_atras=permitir_atras,
+            permitir_cursos=False,
+        )
+        if permitir_atras and opcion is ATRAS:
+            return ATRAS
+        minusc = opcion.lower()
+        if not mostrando_mas and minusc in ("mas", "más"):
+            return "mas"
+        if mostrando_mas and minusc == "cursos":
+            return "cursos"
+        if opcion.isdigit() and 1 <= int(opcion) <= len(cursos):
+            return cursos[int(opcion) - 1]
+        print(f"  ! Escribe un número entre 1 y {len(cursos)}.")
+
+
+def mostrar_archivos_agrupados(archivos: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
+    grupos: dict[str, list[dict]] = defaultdict(list)
+    for a in archivos:
+        grupos[formatear_fecha(a.get("fecha"), con_hora=False)].append(a)
+
+    indexados: list[dict] = []
+    mapa_secciones: dict[str, list[int]] = {}
+    contador_sec = 0
+
+    imprimir_encabezado("Archivos del curso (más antiguo → más reciente)")
+    for fecha in sorted(grupos.keys()):
+        print(f"│\n│  ▸ {fecha}")
+        ultima_seccion: str | None = None
+        clave_actual = "a"
+        for a in sorted(
+            grupos[fecha],
+            key=lambda x: (x.get("orden_seccion", 0), x.get("orden_item", 0)),
+        ):
+            if a["seccion"] != ultima_seccion:
+                clave_actual = letra_seccion(contador_sec)
+                contador_sec += 1
+                mapa_secciones[clave_actual] = []
+                print(f"│    [{clave_actual}] {a['seccion']}")
+                ultima_seccion = a["seccion"]
+            indexados.append(a)
+            mapa_secciones[clave_actual].append(len(indexados))
+            print(f"│      {len(indexados):>2}. {a['nombre']}")
+    return indexados, mapa_secciones
+
+
+def interpretar_seleccion(
+    texto: str, max_idx: int, mapa_secciones: dict[str, list[int]]
+) -> tuple[list[int], list[str]]:
+    if max_idx <= 0:
+        return [], ["no hay archivos disponibles"]
+
+    elegidos: list[int] = []
+    vistos: set[int] = set()
+    errores: list[str] = []
+    claves = list(mapa_secciones.keys())
+    pos = {k: i for i, k in enumerate(claves)}
+
+    def _agregar(n: int) -> None:
+        if n not in vistos:
+            elegidos.append(n)
+            vistos.add(n)
+
+    for parte in texto.strip().split():
+        minusc = parte.lower()
+
+        # Rango abierto hacia el final: '5..' o 'b..'
+        if minusc.endswith("..") and len(minusc) > 2:
+            token = minusc[:-2].strip()
+            if token.isdigit():
+                inicio = int(token)
+                if 1 <= inicio <= max_idx:
+                    for n in range(inicio, max_idx + 1):
+                        _agregar(n)
+                else:
+                    errores.append(f"'{parte}' fuera de rango (1-{max_idx})")
+            elif token in pos:
+                for k in claves[pos[token] :]:
+                    for n in mapa_secciones[k]:
+                        _agregar(n)
+            else:
+                errores.append(f"'{parte}' rango abierto inválido")
+            continue
+
+        if minusc in mapa_secciones:
+            for n in mapa_secciones[minusc]:
+                _agregar(n)
+            continue
+
+        if "-" in parte:
+            izq, der = [x.strip().lower() for x in parte.split("-", 1)]
+            if izq.isdigit() and der.isdigit():
+                inicio, fin = sorted((int(izq), int(der)))
+                if inicio < 1 or fin > max_idx:
+                    errores.append(f"'{parte}' fuera de rango (1-{max_idx})")
+                else:
+                    for n in range(inicio, fin + 1):
+                        _agregar(n)
+            elif izq.isalpha() and der.isalpha():
+                if izq in pos and der in pos:
+                    s_ini, s_fin = sorted((pos[izq], pos[der]))
+                    for k in claves[s_ini : s_fin + 1]:
+                        for n in mapa_secciones[k]:
+                            _agregar(n)
+                else:
+                    rango = f"{claves[0]}-{claves[-1]}" if claves else "ninguno"
+                    errores.append(f"'{parte}' fuera de rango ({rango})")
+            else:
+                errores.append(f"'{parte}' rango inválido")
+            continue
+
+        if parte.isdigit():
+            n = int(parte)
+            if 1 <= n <= max_idx:
+                _agregar(n)
+            else:
+                errores.append(f"'{parte}' fuera de rango (1-{max_idx})")
+        else:
+            errores.append(f"'{parte}' no reconocido")
+
+    return elegidos, errores
+
+
+def pedir_seleccion_archivos(
+    max_idx: int,
+    mapa_secciones: dict[str, list[int]],
+    en_vista_previa: bool = False,
+    permitir_atras: bool = True,
+    permitir_cd_up: bool = False,
+) -> list[int] | tuple[str, list[int]] | object:
+    op_ext = "" if en_vista_previa else "e -<sel> = extensiones"
+    # Deja 'cd ..' para subir de pestaña y reserva 'atras' solo para salir de la vista de extensiones
+    op_atras = "atras = todos" if (en_vista_previa and permitir_atras) else ""
+    op_cd = "cd .. = pestaña padre" if (permitir_cd_up and not en_vista_previa) else ""
+    imprimir_pie(
+        "Enter = todo",
+        "1 2, 1-3, 3.. = archivos",
+        "a, a-c, b.. = secciones",
+        op_ext,
+    )
+    barra_nav = " | ".join(x for x in (op_cd, op_atras, "cursos = cursos", "salir = terminar") if x)
+    print(f"  {barra_nav}")
+
+    while True:
+        crudo = pedir_entrada("  > Elegir: ", permitir_atras=(en_vista_previa and permitir_atras))
+        if en_vista_previa and permitir_atras and crudo is ATRAS:
+            return ATRAS
+        if permitir_cd_up and not en_vista_previa and re.fullmatch(r"cd\s*\.\.[\\/]*", crudo.lower()):
+            return SUBIR_TAB
+        if crudo == "":
+            return list(range(1, max_idx + 1))
+
+        m_ext = re.match(r"^e\s+-(.*)$", crudo, flags=re.I)
+        if m_ext:
+            if en_vista_previa:
+                print("  ! Las extensiones ya se muestran en esta vista.")
+                continue
+            expr = m_ext.group(1).strip()
+            if not expr:
+                print("  ! Indica elementos después de 'e -' (ej. e -1, e -1-3, e -a, e -3..).")
+                continue
+            elegidos, errores = interpretar_seleccion(expr, max_idx, mapa_secciones)
+            for err in errores:
+                print(f"  ! Ignorado: {err}")
+            if elegidos:
+                return ("ext", elegidos)
+            print("  ! Ningún elemento válido tras 'e -'.")
+            continue
+
+        elegidos, errores = interpretar_seleccion(crudo, max_idx, mapa_secciones)
+        for err in errores:
+            print(f"  ! Ignorado: {err}")
+        if elegidos:
+            return elegidos
+        print("  ! Selección inválida.")
+
+
+def seleccionar_carpeta_destino(
+    dir_inicio: Path,
+    titulo: str = "Carpeta de destino",
+    etiqueta_enter: str = "Enter = guardar aquí",
+    etiqueta_atras: str = "atras = archivos",
+    permitir_cursos: bool = True,
+    permitir_borrar: bool = False,
+) -> Path | None | object:
+    """Navegador de carpetas estilo cd / mkdir / cd .. sin crear carpetas antes de descargar."""
+    actual = (validar_ruta_carpeta(str(dir_inicio)) or Path.cwd()).resolve()
+
+    while True:
+        subcarpetas: list[Path] = []
+        sin_permiso = False
+        if actual.exists():
+            try:
+                subcarpetas = sorted(
+                    [p for p in actual.iterdir() if p.is_dir()],
+                    key=lambda p: p.name.lower(),
+                )
+            except PermissionError:
+                sin_permiso = True
+
+        imprimir_encabezado(titulo)
+        estado = "" if actual.exists() else "  (nueva — se crea al descargar)"
+        print(f"│  Actual: {actual}{estado}")
+        print("│")
+        if sin_permiso:
+            print("│  (sin permisos para leer subcarpetas aquí)")
+        elif subcarpetas:
+            for i, d in enumerate(subcarpetas, start=1):
+                print(f"│  [{i}] {d.name}/")
+        else:
+            print("│  (no hay subcarpetas aquí)")
+
+        imprimir_pie(
+            etiqueta_enter,
+            "<nombre> = nueva/abrir carpeta",
+            "cd .. = carpeta padre",
+        )
+        nav_partes = [etiqueta_atras]
+        if permitir_borrar:
+            nav_partes.append("none = borrar")
+        if permitir_cursos:
+            nav_partes.append("cursos = cursos")
+        nav_partes.append("salir = terminar")
+        print(f"  {' | '.join(nav_partes)}")
+
+        prompt = f"  > Carpeta (1-{len(subcarpetas)}): " if subcarpetas else "  > Carpeta: "
+        crudo = pedir_entrada(prompt, permitir_atras=True, permitir_cursos=permitir_cursos)
+        if crudo is ATRAS:
+            return ATRAS
+        if permitir_borrar and crudo.lower() == "none":
+            return None
+        if re.fullmatch(r"cd\s*\.\.[\\/]*", crudo.lower()):
+            if actual.parent == actual:
+                print("  ! Ya estás en la raíz del sistema.")
+            else:
+                actual = actual.parent
+            continue
+        if crudo == "":
+            return actual
+        if crudo.isdigit():
+            idx = int(crudo)
+            if 1 <= idx <= len(subcarpetas):
+                actual = subcarpetas[idx - 1]
+                continue
+            print(f"  ! No existe la subcarpeta [{idx}].")
+            continue
+
+        rel = limpiar_ruta_relativa(crudo)
+        if str(rel) == ".":
+            print("  ! Escribe un nombre de carpeta válido.")
+            continue
+        objetivo = actual / rel
+        if objetivo.exists() and objetivo.is_file():
+            print(f"  ! '{objetivo.name}' es un archivo. Elige otro nombre.")
+            continue
+        actual = objetivo
+
+
+def extraer_filas_pestanas_curso(texto_html: str, url_curso: str) -> list[list[dict]]:
+    """
+    Detecta barras de pestañas 'onetopic' de Moodle ignorando el panel de mensajería
+    ('Contactos', 'Peticiones'), menús emergentes y la barra superior.
+    """
+    sopa = BeautifulSoup(texto_html, "html.parser")
+    id_curso = parse_qs(urlparse(url_curso).query).get("id", [""])[0]
+    if not id_curso:
+        return []
+
+    alcance = sopa.select_one("#region-main, main, .course-content") or sopa
+    filas: list[list[dict]] = []
+    firmas_vistas: set[tuple[str, ...]] = set()
+    clases_excluidas = {"message-drawer", "popover-region", "navbar"}
+
+    for lista_tabs in alcance.select("ul.nav-tabs, div.onetopic-tabs ul, [role='tablist']"):
+        if lista_tabs.find_parent(attrs={"data-region": "message-drawer"}) or lista_tabs.find_parent(
+            class_=lambda c: c and bool(clases_excluidas & set(c if isinstance(c, list) else c.split()))
+        ):
+            continue
+
+        elementos: list[dict] = []
+        secciones_vistas: set[str] = set()
+        for a in lista_tabs.find_all("a", href=True):
+            href_crudo = a["href"].strip()
+            if href_crudo.startswith("#"):
+                continue
+            href = urljoin(url_curso, href_crudo)
+            analizada = urlparse(href)
+            if "/course/view.php" not in analizada.path:
+                continue
+            qs = parse_qs(analizada.query)
+            if qs.get("id", [""])[0] != id_curso or "section" not in qs:
+                continue
+            num_sec = qs["section"][0]
+            titulo = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            if not titulo or num_sec in secciones_vistas:
+                continue
+            secciones_vistas.add(num_sec)
+
+            clases = " ".join(a.get("class", [])).lower()
+            clases_padre = " ".join(a.parent.get("class", [])).lower() if a.parent else ""
+            es_activa = (
+                "active" in clases
+                or "active" in clases_padre
+                or a.get("aria-selected") == "true"
+                or a.get("aria-current") in ("true", "page")
+            )
+            href_limpio = urlunparse(analizada._replace(fragment=""))
+            elementos.append({"titulo": titulo, "url": href_limpio, "activa": es_activa})
+
+        if len(elementos) >= 2:
+            firma = tuple(el["url"] for el in elementos)
+            if firma not in firmas_vistas:
+                firmas_vistas.add(firma)
+                filas.append(elementos)
+
+    return filas
+
+
+def pagina_tiene_descargables(texto_html: str) -> bool:
+    sopa = BeautifulSoup(texto_html, "html.parser")
+    alcance = sopa.select_one("#region-main, main, .course-content") or sopa
+    return bool(alcance.select_one(_SELECTOR_DESCARGABLES))
+
+
+def seleccionar_pestana_curso(
+    sesion: requests.Session,
+    curso: dict,
+    pila_inicial: list[tuple[str, str, int]] | None = None,
+    cache_paginas: dict[str, str] | None = None,
+    cache_visibles: dict[tuple[str, int], list[dict]] | None = None,
+) -> tuple[str, list[tuple[str, str, int]] | None] | object:
+    """Navega pestañas anidadas de Moodle como carpetas, ocultando pestañas vacías y bloqueando Enter en padres."""
+    if cache_paginas is None:
+        cache_paginas = {}
+    if cache_visibles is None:
+        cache_visibles = {}
+
+    def obtener_html(url: str) -> str:
+        if url not in cache_paginas:
+            r = sesion.get(url, timeout=25)
+            if "/login/" in r.url:
+                raise SystemExit("  ✗ La sesión expiró. Vuelve a ejecutar el programa.")
+            cache_paginas[url] = r.text
+        return cache_paginas[url]
+
+    def obtener_pestanas_visibles(url_actual: str, nivel: int) -> list[dict]:
+        clave = (url_actual, nivel)
+        if clave in cache_visibles:
+            return cache_visibles[clave]
+        if nivel >= 6:
+            return []
+        filas = extraer_filas_pestanas_curso(obtener_html(url_actual), url_actual)
+        fila_cruda = filas[nivel] if nivel < len(filas) else []
+        if not fila_cruda:
+            cache_visibles[clave] = []
+            return []
+
+        def _tiene_contenido(tab: dict) -> bool:
+            html_tab = obtener_html(tab["url"])
+            sub_filas = extraer_filas_pestanas_curso(html_tab, tab["url"])
+            if len(sub_filas) > nivel + 1:
+                return bool(obtener_pestanas_visibles(tab["url"], nivel + 1))
+            return pagina_tiene_descargables(html_tab)
+
+        banderas = ejecutar_en_paralelo(_tiene_contenido, fila_cruda, hilos=None if nivel == 0 else 0)
+        cache_visibles[clave] = [tab for tab, util in zip(fila_cruda, banderas) if util]
+        return cache_visibles[clave]
+
+    if not extraer_filas_pestanas_curso(obtener_html(curso["url"]), curso["url"]):
+        return curso["url"], None
+    if not pila_inicial and not obtener_pestanas_visibles(curso["url"], 0):
+        return curso["url"], None
+
+    pila: list[tuple[str, str, int]] = (
+        list(pila_inicial) if pila_inicial else [(curso["nombre"], curso["url"], 0)]
+    )
+
+    while True:
+        _, url_actual, nivel = pila[-1]
+        fila_activa = obtener_pestanas_visibles(url_actual, nivel)
+        # Al llegar a una sección hoja, entra directo a mostrar sus archivos sin pedir Enter
+        if not fila_activa:
+            return url_actual, pila
+
+        ruta_visible = " / ".join(nombre for nombre, _, _ in pila)
+        imprimir_encabezado("Secciones del curso")
+        print(f"│  Actual: {ruta_visible}")
+        print("│")
+        for i, tab in enumerate(fila_activa, start=1):
+            marca = " *" if tab["activa"] else ""
+            print(f"│  [{i}] {tab['titulo']}/{marca}")
+        imprimir_pie("cd .. = pestaña padre", "cursos = cursos", "salir = terminar")
+        prompt = f"  > Sección (1-{len(fila_activa)}): "
+
+        crudo = pedir_entrada(prompt)
+        if re.fullmatch(r"cd\s*\.\.[\\/]*", crudo.lower()):
+            if len(pila) > 1:
+                pila.pop()
+            else:
+                print("  ! Ya estás en el nivel superior del curso.")
+            continue
+        if crudo.isdigit() and 1 <= int(crudo) <= len(fila_activa):
+            elegida = fila_activa[int(crudo) - 1]
+            pila.append((elegida["titulo"], elegida["url"], nivel + 1))
+            continue
+        print("  ! Entrada inválida.")
+
+
+def abrir_carpeta(ruta: Path) -> None:
+    if not ruta.exists():
+        print(f"  ! La carpeta no existe (no se guardaron archivos): {ruta}")
+        return
+    try:
+        if sys.platform.startswith("win") and hasattr(os, "startfile"):
+            os.startfile(str(ruta))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(ruta)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            # Soporta escritorios Linux (xdg-open / gio) y WSL sobre Windows (wslview)
+            abridor = (
+                shutil.which("xdg-open")
+                or shutil.which("wslview")
+                or (["gio", "open"] if shutil.which("gio") else None)
+            )
+            if abridor is None:
+                print(f"  ! No se detectó un gestor de archivos gráfico en este sistema. Ruta: {ruta}")
+                return
+            cmd = [*abridor, str(ruta)] if isinstance(abridor, list) else [abridor, str(ruta)]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"  ✓ Carpeta abierta: {ruta}")
+    except Exception as e:
+        print(f"  ✗ No se pudo abrir la carpeta: {e}")
+
+

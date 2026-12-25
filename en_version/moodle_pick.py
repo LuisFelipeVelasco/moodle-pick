@@ -1395,3 +1395,459 @@ def download_file(session: requests.Session, fileurl: str, dest: Path) -> Path:
     raise RuntimeError("Could not resolve a downloadable file URL.")
 
 
+# ── Course, tab, file, and folder navigation ──────────────────────────────────
+
+def select_course(
+    courses: list[dict],
+    showing_more: bool = False,
+    saved_roots: dict[str, str] | None = None,
+    allow_back: bool = False,
+    header_prefix: str = "Courses",
+) -> dict | str | object:
+    subtitle = "All / Other Semesters" if showing_more else "Current Semester"
+    print_header(f"{header_prefix} — {subtitle}")
+    for i, c in enumerate(courses, start=1):
+        saved = saved_roots.get(c["fullname"]) if saved_roots else None
+        suffix = f"  → {saved}" if saved else ""
+        print(f"│  [{i}] {c['fullname']}{suffix}")
+
+    toggle_opt = "courses = current semester" if showing_more else "more = other courses"
+    back_opt = "back = menu" if allow_back else ""
+    print_footer(toggle_opt, back_opt, "exit = quit")
+
+    while True:
+        choice = ask_input(
+            f"  > Course (1-{len(courses)}): ",
+            allow_back=allow_back,
+            allow_courses=False,
+        )
+        if allow_back and choice is BACK:
+            return BACK
+        low = choice.lower()
+        if not showing_more and low == "more":
+            return "more"
+        if showing_more and low == "courses":
+            return "courses"
+        if choice.isdigit() and 1 <= int(choice) <= len(courses):
+            return courses[int(choice) - 1]
+        print(f"  ! Enter a number from 1 to {len(courses)}.")
+
+
+def display_files_grouped(files: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for f in files:
+        groups[fmt_date(f.get("file_dt"), with_time=False)].append(f)
+
+    indexed: list[dict] = []
+    section_map: dict[str, list[int]] = {}
+    sec_counter = 0
+
+    print_header("Course Files (oldest → newest)")
+    for date_label in sorted(groups.keys()):
+        print(f"│\n│  ▸ {date_label}")
+        last_section: str | None = None
+        current_key = "a"
+        for f in sorted(
+            groups[date_label],
+            key=lambda x: (x.get("section_order", 0), x.get("item_order", 0)),
+        ):
+            if f["section"] != last_section:
+                current_key = section_letter(sec_counter)
+                sec_counter += 1
+                section_map[current_key] = []
+                print(f"│    [{current_key}] {f['section']}")
+                last_section = f["section"]
+            indexed.append(f)
+            section_map[current_key].append(len(indexed))
+            print(f"│      {len(indexed):>2}. {f['filename']}")
+    return indexed, section_map
+
+
+def parse_selection(
+    raw: str, max_idx: int, section_map: dict[str, list[int]]
+) -> tuple[list[int], list[str]]:
+    if max_idx <= 0:
+        return [], ["no files available"]
+
+    selected: list[int] = []
+    seen: set[int] = set()
+    errors: list[str] = []
+    skeys = list(section_map.keys())
+    spos = {k: i for i, k in enumerate(skeys)}
+
+    def _add(n: int) -> None:
+        if n not in seen:
+            selected.append(n)
+            seen.add(n)
+
+    for part in raw.strip().split():
+        low = part.lower()
+
+        # Open-ended tail range: '5..' or 'b..'
+        if low.endswith("..") and len(low) > 2:
+            token = low[:-2].strip()
+            if token.isdigit():
+                start = int(token)
+                if 1 <= start <= max_idx:
+                    for n in range(start, max_idx + 1):
+                        _add(n)
+                else:
+                    errors.append(f"'{part}' out of range (1-{max_idx})")
+            elif token in spos:
+                for k in skeys[spos[token] :]:
+                    for n in section_map[k]:
+                        _add(n)
+            else:
+                errors.append(f"'{part}' invalid tail range")
+            continue
+
+        if low in section_map:
+            for n in section_map[low]:
+                _add(n)
+            continue
+
+        if "-" in part:
+            left, right = [x.strip().lower() for x in part.split("-", 1)]
+            if left.isdigit() and right.isdigit():
+                start, end = sorted((int(left), int(right)))
+                if start < 1 or end > max_idx:
+                    errors.append(f"'{part}' out of range (1-{max_idx})")
+                else:
+                    for n in range(start, end + 1):
+                        _add(n)
+            elif left.isalpha() and right.isalpha():
+                if left in spos and right in spos:
+                    s_start, s_end = sorted((spos[left], spos[right]))
+                    for k in skeys[s_start : s_end + 1]:
+                        for n in section_map[k]:
+                            _add(n)
+                else:
+                    rng = f"{skeys[0]}-{skeys[-1]}" if skeys else "none"
+                    errors.append(f"'{part}' out of range ({rng})")
+            else:
+                errors.append(f"'{part}' invalid range")
+            continue
+
+        if part.isdigit():
+            n = int(part)
+            if 1 <= n <= max_idx:
+                _add(n)
+            else:
+                errors.append(f"'{part}' out of range (1-{max_idx})")
+        else:
+            errors.append(f"'{part}' unrecognized")
+
+    return selected, errors
+
+
+def prompt_file_selection(
+    max_idx: int,
+    section_map: dict[str, list[int]],
+    in_preview: bool = False,
+    allow_back: bool = True,
+    allow_cd_up: bool = False,
+) -> list[int] | tuple[str, list[int]] | object:
+    ext_opt = "" if in_preview else "e -<sel> = extensions"
+    # Keep 'cd ..' for parent tab navigation and reserve 'back' only for exiting extension preview
+    back_opt = "back = all files" if (in_preview and allow_back) else ""
+    cd_opt = "cd .. = parent tab" if (allow_cd_up and not in_preview) else ""
+    print_footer(
+        "Enter = all",
+        "1 2, 1-3, 3.. = files",
+        "a, a-c, b.. = sections",
+        ext_opt,
+    )
+    nav_bar = " | ".join(x for x in (cd_opt, back_opt, "courses = courses", "exit = quit") if x)
+    print(f"  {nav_bar}")
+
+    while True:
+        raw = ask_input("  > Select: ", allow_back=(in_preview and allow_back))
+        if in_preview and allow_back and raw is BACK:
+            return BACK
+        if allow_cd_up and not in_preview and re.fullmatch(r"cd\s*\.\.[\\/]*", raw.lower()):
+            return CD_UP
+        if raw == "":
+            return list(range(1, max_idx + 1))
+
+        m_ext = re.match(r"^e\s+-(.*)$", raw, flags=re.I)
+        if m_ext:
+            if in_preview:
+                print("  ! Extensions are already shown in this view.")
+                continue
+            expr = m_ext.group(1).strip()
+            if not expr:
+                print("  ! Specify items after 'e -' (e.g. e -1, e -1-3, e -a, e -3..).")
+                continue
+            picks, errors = parse_selection(expr, max_idx, section_map)
+            for err in errors:
+                print(f"  ! Ignored: {err}")
+            if picks:
+                return ("ext", picks)
+            print("  ! No valid items after 'e -'.")
+            continue
+
+        picks, errors = parse_selection(raw, max_idx, section_map)
+        for err in errors:
+            print(f"  ! Ignored: {err}")
+        if picks:
+            return picks
+        print("  ! Invalid selection.")
+
+
+def select_destination_dir(
+    start_dir: Path,
+    title: str = "Save Destination",
+    enter_label: str = "Enter = save here",
+    back_label: str = "back = files",
+    allow_courses: bool = True,
+    allow_clear: bool = False,
+) -> Path | None | object:
+    """Folder navigator acting like cd / mkdir / cd .. without creating folders prematurely."""
+    current = (validate_folder_path(str(start_dir)) or Path.cwd()).resolve()
+
+    while True:
+        subdirs: list[Path] = []
+        perm_error = False
+        if current.exists():
+            try:
+                subdirs = sorted(
+                    [p for p in current.iterdir() if p.is_dir()],
+                    key=lambda p: p.name.lower(),
+                )
+            except PermissionError:
+                perm_error = True
+
+        print_header(title)
+        status = "" if current.exists() else "  (new — created on download)"
+        print(f"│  Current: {current}{status}")
+        print("│")
+        if perm_error:
+            print("│  (permission denied reading subfolders here)")
+        elif subdirs:
+            for i, d in enumerate(subdirs, start=1):
+                print(f"│  [{i}] {d.name}/")
+        else:
+            print("│  (no subfolders here)")
+
+        print_footer(
+            enter_label,
+            "<name> = new/open folder",
+            "cd .. = parent folder",
+        )
+        nav_parts = [back_label]
+        if allow_clear:
+            nav_parts.append("none = clear")
+        if allow_courses:
+            nav_parts.append("courses = courses")
+        nav_parts.append("exit = quit")
+        print(f"  {' | '.join(nav_parts)}")
+
+        prompt = f"  > Folder (1-{len(subdirs)}): " if subdirs else "  > Folder: "
+        raw = ask_input(prompt, allow_back=True, allow_courses=allow_courses)
+        if raw is BACK:
+            return BACK
+        if allow_clear and raw.lower() == "none":
+            return None
+        if re.fullmatch(r"cd\s*\.\.[\\/]*", raw.lower()):
+            if current.parent == current:
+                print("  ! Already at filesystem root.")
+            else:
+                current = current.parent
+            continue
+        if raw == "":
+            return current
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(subdirs):
+                current = subdirs[idx - 1]
+                continue
+            print(f"  ! No subfolder [{idx}].")
+            continue
+
+        rel = clean_rel_path(raw)
+        if str(rel) == ".":
+            print("  ! Enter a valid folder name.")
+            continue
+        target = current / rel
+        if target.exists() and target.is_file():
+            print(f"  ! '{target.name}' is a file. Choose another name.")
+            continue
+        current = target
+
+
+def extract_course_tab_rows(html_text: str, course_url: str) -> list[list[dict]]:
+    """
+    Parse Moodle 'onetopic' tab bars while ignoring messaging drawers ('Contactos', 'Peticiones'),
+    popovers, and top navbars.
+    """
+    soup = BeautifulSoup(html_text, "html.parser")
+    course_id = parse_qs(urlparse(course_url).query).get("id", [""])[0]
+    if not course_id:
+        return []
+
+    scope = soup.select_one("#region-main, main, .course-content") or soup
+    rows: list[list[dict]] = []
+    seen_sigs: set[tuple[str, ...]] = set()
+    excluded_classes = {"message-drawer", "popover-region", "navbar"}
+
+    for tablist in scope.select("ul.nav-tabs, div.onetopic-tabs ul, [role='tablist']"):
+        if tablist.find_parent(attrs={"data-region": "message-drawer"}) or tablist.find_parent(
+            class_=lambda c: c and bool(excluded_classes & set(c if isinstance(c, list) else c.split()))
+        ):
+            continue
+
+        row_items: list[dict] = []
+        seen_sections: set[str] = set()
+        for a in tablist.find_all("a", href=True):
+            raw_href = a["href"].strip()
+            if raw_href.startswith("#"):
+                continue
+            href = urljoin(course_url, raw_href)
+            parsed = urlparse(href)
+            if "/course/view.php" not in parsed.path:
+                continue
+            qs = parse_qs(parsed.query)
+            if qs.get("id", [""])[0] != course_id or "section" not in qs:
+                continue
+            sec_num = qs["section"][0]
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            if not title or sec_num in seen_sections:
+                continue
+            seen_sections.add(sec_num)
+
+            classes = " ".join(a.get("class", [])).lower()
+            parent_cls = " ".join(a.parent.get("class", [])).lower() if a.parent else ""
+            is_active = (
+                "active" in classes
+                or "active" in parent_cls
+                or a.get("aria-selected") == "true"
+                or a.get("aria-current") in ("true", "page")
+            )
+            clean_href = urlunparse(parsed._replace(fragment=""))
+            row_items.append({"title": title, "url": clean_href, "active": is_active})
+
+        if len(row_items) >= 2:
+            sig = tuple(it["url"] for it in row_items)
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                rows.append(row_items)
+
+    return rows
+
+
+def page_has_downloadables(html_text: str) -> bool:
+    soup = BeautifulSoup(html_text, "html.parser")
+    scope = soup.select_one("#region-main, main, .course-content") or soup
+    return bool(scope.select_one(_DOWNLOADABLE_SELECTOR))
+
+
+def select_course_tab(
+    session: requests.Session,
+    course: dict,
+    initial_stack: list[tuple[str, str, int]] | None = None,
+    page_cache: dict[str, str] | None = None,
+    visible_cache: dict[tuple[str, int], list[dict]] | None = None,
+) -> tuple[str, list[tuple[str, str, int]] | None] | object:
+    """Navigate nested Moodle tabs like folders, hiding empty leaf tabs and blocking Enter on parent tabs."""
+    if page_cache is None:
+        page_cache = {}
+    if visible_cache is None:
+        visible_cache = {}
+
+    def fetch_html(url: str) -> str:
+        if url not in page_cache:
+            r = session.get(url, timeout=25)
+            if "/login/" in r.url:
+                raise SystemExit("  ✗ Session expired. Please run the script again.")
+            page_cache[url] = r.text
+        return page_cache[url]
+
+    def get_visible_tabs(current_url: str, depth: int) -> list[dict]:
+        key = (current_url, depth)
+        if key in visible_cache:
+            return visible_cache[key]
+        if depth >= 6:
+            return []
+        rows = extract_course_tab_rows(fetch_html(current_url), current_url)
+        raw_row = rows[depth] if depth < len(rows) else []
+        if not raw_row:
+            visible_cache[key] = []
+            return []
+
+        def _has_content(tab: dict) -> bool:
+            tab_html = fetch_html(tab["url"])
+            sub_rows = extract_course_tab_rows(tab_html, tab["url"])
+            if len(sub_rows) > depth + 1:
+                return bool(get_visible_tabs(tab["url"], depth + 1))
+            return page_has_downloadables(tab_html)
+
+        flags = run_parallel(_has_content, raw_row, workers=None if depth == 0 else 0)
+        visible_cache[key] = [tab for tab, keep in zip(raw_row, flags) if keep]
+        return visible_cache[key]
+
+    if not extract_course_tab_rows(fetch_html(course["url"]), course["url"]):
+        return course["url"], None
+    if not initial_stack and not get_visible_tabs(course["url"], 0):
+        return course["url"], None
+
+    stack: list[tuple[str, str, int]] = (
+        list(initial_stack) if initial_stack else [(course["fullname"], course["url"], 0)]
+    )
+
+    while True:
+        _, current_url, depth = stack[-1]
+        active_row = get_visible_tabs(current_url, depth)
+        # Leaf section reached: enter it immediately instead of asking to press Enter
+        if not active_row:
+            return current_url, stack
+
+        breadcrumb = " / ".join(name for name, _, _ in stack)
+        print_header("Course Sections")
+        print(f"│  Current: {breadcrumb}")
+        print("│")
+        for i, tab in enumerate(active_row, start=1):
+            mark = " *" if tab["active"] else ""
+            print(f"│  [{i}] {tab['title']}/{mark}")
+        print_footer("cd .. = parent tab", "courses = courses", "exit = quit")
+        prompt = f"  > Section (1-{len(active_row)}): "
+
+        raw = ask_input(prompt)
+        if re.fullmatch(r"cd\s*\.\.[\\/]*", raw.lower()):
+            if len(stack) > 1:
+                stack.pop()
+            else:
+                print("  ! Already at top level of the course.")
+            continue
+        if raw.isdigit() and 1 <= int(raw) <= len(active_row):
+            chosen = active_row[int(raw) - 1]
+            stack.append((chosen["title"], chosen["url"], depth + 1))
+            continue
+        print("  ! Invalid input.")
+
+
+def open_directory(path: Path) -> None:
+    if not path.exists():
+        print(f"  ! Folder does not exist (no files were saved): {path}")
+        return
+    try:
+        if sys.platform.startswith("win") and hasattr(os, "startfile"):
+            os.startfile(str(path))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            # Support standard Linux desktops (xdg-open / gio) and WSL on Windows (wslview / explorer.exe)
+            opener = (
+                shutil.which("xdg-open")
+                or shutil.which("wslview")
+                or (["gio", "open"] if shutil.which("gio") else None)
+            )
+            if opener is None:
+                print(f"  ! No GUI file manager detected on this system. Path: {path}")
+                return
+            cmd = [*opener, str(path)] if isinstance(opener, list) else [opener, str(path)]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"  ✓ Opened folder: {path}")
+    except Exception as e:
+        print(f"  ✗ Could not open folder: {e}")
+
+
