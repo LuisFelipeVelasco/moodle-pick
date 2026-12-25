@@ -451,3 +451,242 @@ def parse_cli_args(argv: list[str]) -> tuple[str | None, int]:
     return (mode, count) if mode else (None, 0)
 
 
+# ── Moodle authentication & course discovery ─────────────────────────────────
+
+def validate_moodle_url(session: requests.Session, url: str) -> tuple[str | None, str]:
+    clean_url = str(url or "").strip().rstrip("/")
+    parsed = urlparse(clean_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        print("  ! URL must start with http:// or https://")
+        return None, ""
+
+    # Strip common page suffixes in case the user pasted a full browser URL
+    for suffix in ("/login/index.php", "/my/courses.php", "/my"):
+        if clean_url.lower().endswith(suffix):
+            clean_url = clean_url[: -len(suffix)].rstrip("/")
+
+    # Some universities host Moodle at the root domain, others under /moodle
+    candidates = [f"{clean_url}/login/index.php"]
+    if not clean_url.lower().endswith("/moodle"):
+        candidates.append(f"{clean_url}/moodle/login/index.php")
+
+    last_err = None
+    for login_url in candidates:
+        try:
+            page = session.get(login_url, timeout=20, allow_redirects=True)
+            if page.status_code != 200:
+                last_err = f"HTTP {page.status_code}: {login_url}"
+                continue
+            low = page.text.lower()
+            if not ("logintoken" in low or "moodle" in low or 'name="username"' in low):
+                last_err = f"Not a Moodle login page: {page.url}"
+                continue
+
+            # Keep the real base path after redirects (e.g. Univalle redirects / -> /moodle)
+            final_parsed = urlparse(page.url)
+            final_path = re.sub(r"/login/index\.php.*$", "", final_parsed.path, flags=re.I).rstrip("/")
+            resolved_base = f"{final_parsed.scheme}://{final_parsed.netloc}{final_path}"
+
+            soup = BeautifulSoup(page.text, "html.parser")
+            token_el = soup.find("input", {"name": "logintoken"})
+            return resolved_base, (token_el["value"] if token_el and token_el.has_attr("value") else "")
+        except Exception as e:
+            last_err = f"Could not connect to '{login_url}': {e}"
+
+    print(f"  ! {last_err or 'Invalid Moodle URL.'}")
+    return None, ""
+
+
+def make_session(cfg: dict) -> tuple[requests.Session, str, str]:
+    global BASE_URL
+    apply_runtime_config(cfg)
+
+    s = requests.Session()
+    pool_size = max(10, THREADS + 4)
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    s.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    })
+
+    print_header("Moodle Downloader")
+    print(f"│  Config:  {CONFIG_PATH}")
+    print(f"│  Threads: {THREADS} | Root: {WORK_DIR}")
+    print_footer("exit = quit")
+
+    # 1. Resolve and verify the Moodle base URL
+    candidate_url = cfg["default"]["base_url"]
+    login_token = ""
+    while True:
+        if not candidate_url:
+            candidate_url = ask_input("\n  > Moodle BASE_URL: ", allow_courses=False)
+        valid_url, login_token = validate_moodle_url(s, candidate_url)
+        if valid_url:
+            BASE_URL = valid_url
+            print(f"  ✓ Connected to Moodle: {BASE_URL}")
+            break
+        candidate_url = None
+
+    # 2. Authenticate and confirm we actually landed in an authenticated session
+    login_url = f"{BASE_URL}/login/index.php"
+    cfg_user = cfg["credentials"]["user"]
+    cfg_pass = cfg["credentials"]["password"]
+    first_try = True
+
+    while True:
+        if first_try:
+            username = cfg_user or ""
+            while not username:
+                username = ask_input("\n  > Username: ", allow_courses=False)
+                if not username:
+                    print("  ! Username cannot be empty.")
+            password = cfg_pass if cfg_pass is not None else ask_password("  > Password (hidden): ")
+            first_try = False
+        else:
+            _, login_token = validate_moodle_url(s, BASE_URL)
+            username = ""
+            while not username:
+                username = ask_input("\n  > Username: ", allow_courses=False)
+                if not username:
+                    print("  ! Username cannot be empty.")
+            password = ask_password("  > Password (hidden): ")
+
+        try:
+            resp = s.post(
+                login_url,
+                data={"username": username, "password": password, "logintoken": login_token},
+                timeout=25,
+                allow_redirects=True,
+            )
+        except Exception as e:
+            print(f"  ✗ Connection error during login: {e}")
+            continue
+
+        resp_low = resp.text.lower()
+        if "/login/" in resp.url or "loginerrors" in resp_low or "invalidlogin" in resp_low:
+            print("  ✗ Login failed. Check your username and password.")
+            continue
+
+        try:
+            courses_page = s.get(f"{BASE_URL}/my/courses.php", timeout=25, allow_redirects=True)
+        except Exception as e:
+            print(f"  ✗ Connection error verifying session: {e}")
+            continue
+
+        cp_low = courses_page.text.lower()
+        if "/login/" in courses_page.url or "logout.php?sesskey=" not in cp_low or "notloggedin" in cp_low:
+            print("  ✗ Login failed. Check your username and password.")
+            continue
+
+        m = (
+            re.search(r'"sesskey":"([^"]+)"', courses_page.text)
+            or re.search(r'M\.cfg\.sesskey\s*=\s*["\']([^"\']+)["\']', courses_page.text)
+            or re.search(r'name="sesskey"\s+value="([^"]+)"', courses_page.text)
+        )
+        sesskey = m.group(1) if m else ""
+        if not sesskey:
+            print("  ✗ Could not verify Moodle session key.")
+            continue
+
+        print("  ✓ Login successful.")
+        return s, sesskey, courses_page.text
+
+
+def _parse_course_links(container) -> list[dict]:
+    seen: set[int] = set()
+    courses: list[dict] = []
+    for a in container.select('a[href*="/course/view.php?id="]'):
+        href = a.get("href", "")
+        qs = parse_qs(urlparse(href).query)
+        if "id" not in qs or not qs["id"][0].isdigit():
+            continue
+        cid = int(qs["id"][0])
+        name = unicodedata.normalize("NFC", a.get_text(" ", strip=True))
+        if cid in seen or not name:
+            continue
+        seen.add(cid)
+        courses.append({"id": cid, "fullname": name, "url": urljoin(BASE_URL or "", href)})
+    return courses
+
+
+def get_all_courses(
+    session: requests.Session, sesskey: str, prefetched_html: str | None = None
+) -> list[dict]:
+    if sesskey:
+        ajax_url = f"{BASE_URL}/lib/ajax/service.php?sesskey={sesskey}"
+        payload = [{
+            "index": 0,
+            "methodname": "core_course_get_enrolled_courses_by_timeline_classification",
+            "args": {
+                "offset": 0,
+                "limit": 0,
+                "classification": "all",
+                "sort": "fullname",
+                "customfieldname": "",
+                "customfieldvalue": "",
+            },
+        }]
+        try:
+            data = session.post(ajax_url, json=payload, timeout=25).json()
+            if isinstance(data, list) and data and not data[0].get("error"):
+                raw_courses = data[0].get("data", {}).get("courses", [])
+                if raw_courses:
+                    return [
+                        {
+                            "id": c["id"],
+                            "fullname": unicodedata.normalize("NFC", c.get("fullname") or c.get("shortname") or "Unnamed"),
+                            "url": c.get("viewurl") or f"{BASE_URL}/course/view.php?id={c['id']}",
+                        }
+                        for c in raw_courses
+                        if "id" in c
+                    ]
+        except Exception:
+            pass
+
+    html_text = prefetched_html if prefetched_html is not None else session.get(f"{BASE_URL}/my/courses.php", timeout=25).text
+    return _parse_course_links(BeautifulSoup(html_text, "html.parser"))
+
+
+def get_current_semester_courses(
+    session: requests.Session, sesskey: str, prefetched_html: str | None = None
+) -> list[dict]:
+    # Prefer the 'Semestre actual' tab when present (e.g. Univalle); otherwise fall back to all courses
+    html_text = prefetched_html if prefetched_html is not None else session.get(f"{BASE_URL}/my/courses.php", timeout=25).text
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    for tab_btn in soup.select('a[role="tab"], button[role="tab"], .nav-link'):
+        if "semestre actual" in tab_btn.get_text(" ", strip=True).lower():
+            target_id = (
+                tab_btn.get("href", "").lstrip("#")
+                or tab_btn.get("data-bs-target", "").lstrip("#")
+                or tab_btn.get("data-target", "").lstrip("#")
+                or tab_btn.get("aria-controls", "")
+            )
+            if target_id:
+                container = soup.find(id=target_id)
+                if container:
+                    found = _parse_course_links(container)
+                    if found:
+                        return found
+                break
+
+    return get_all_courses(session, sesskey, prefetched_html=html_text)
+
+
+def load_extra_courses(
+    courses: list[dict],
+    session: requests.Session,
+    sesskey: str,
+    courses_html: str | None,
+) -> list[dict]:
+    print("\n  ↻ Loading all other courses...")
+    current_ids = {c["id"] for c in courses}
+    all_enrolled = get_all_courses(session, sesskey, prefetched_html=courses_html)
+    rest = [c for c in all_enrolled if c["id"] not in current_ids]
+    return rest if rest else all_enrolled
+
+

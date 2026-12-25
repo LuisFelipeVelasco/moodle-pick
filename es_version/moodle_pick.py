@@ -451,3 +451,242 @@ def analizar_argumentos_cli(argv: list[str]) -> tuple[str | None, int]:
     return (modo, cantidad) if modo else (None, 0)
 
 
+# ── Autenticación en Moodle y consulta de cursos ──────────────────────────────
+
+def validar_url_moodle(sesion: requests.Session, url: str) -> tuple[str | None, str]:
+    url_limpia = str(url or "").strip().rstrip("/")
+    analizada = urlparse(url_limpia)
+    if analizada.scheme not in ("http", "https") or not analizada.netloc:
+        print("  ! La URL debe comenzar con http:// o https://")
+        return None, ""
+
+    # Quita sufijos comunes por si el usuario pegó la URL completa desde el navegador
+    for sufijo in ("/login/index.php", "/my/courses.php", "/my"):
+        if url_limpia.lower().endswith(sufijo):
+            url_limpia = url_limpia[: -len(sufijo)].rstrip("/")
+
+    # Algunas universidades alojan Moodle en la raíz del dominio y otras bajo /moodle
+    candidatas = [f"{url_limpia}/login/index.php"]
+    if not url_limpia.lower().endswith("/moodle"):
+        candidatas.append(f"{url_limpia}/moodle/login/index.php")
+
+    ultimo_error = None
+    for url_login in candidatas:
+        try:
+            pagina = sesion.get(url_login, timeout=20, allow_redirects=True)
+            if pagina.status_code != 200:
+                ultimo_error = f"HTTP {pagina.status_code}: {url_login}"
+                continue
+            minusc = pagina.text.lower()
+            if not ("logintoken" in minusc or "moodle" in minusc or 'name="username"' in minusc):
+                ultimo_error = f"No parece una página de acceso de Moodle: {pagina.url}"
+                continue
+
+            # Conserva la ruta real tras redirecciones (ej. Univalle redirige / -> /moodle)
+            url_final = urlparse(pagina.url)
+            ruta_final = re.sub(r"/login/index\.php.*$", "", url_final.path, flags=re.I).rstrip("/")
+            base_resuelta = f"{url_final.scheme}://{url_final.netloc}{ruta_final}"
+
+            sopa = BeautifulSoup(pagina.text, "html.parser")
+            campo_token = sopa.find("input", {"name": "logintoken"})
+            return base_resuelta, (campo_token["value"] if campo_token and campo_token.has_attr("value") else "")
+        except Exception as e:
+            ultimo_error = f"No se pudo conectar a '{url_login}': {e}"
+
+    print(f"  ! {ultimo_error or 'URL de Moodle no válida.'}")
+    return None, ""
+
+
+def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
+    global URL_BASE
+    aplicar_config_ejecucion(config)
+
+    sesion = requests.Session()
+    tam_pool = max(10, HILOS + 4)
+    adaptador = HTTPAdapter(pool_connections=tam_pool, pool_maxsize=tam_pool)
+    sesion.mount("https://", adaptador)
+    sesion.mount("http://", adaptador)
+    sesion.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    })
+
+    imprimir_encabezado("Descargador de Moodle")
+    print(f"│  Configuración: {RUTA_CONFIG}")
+    print(f"│  Hilos: {HILOS} | Carpeta raíz: {DIR_TRABAJO}")
+    imprimir_pie("salir = terminar")
+
+    # 1. Validar URL base de Moodle
+    url_candidata = config["por_defecto"]["url_base"]
+    token_login = ""
+    while True:
+        if not url_candidata:
+            url_candidata = pedir_entrada("\n  > URL_BASE de Moodle: ", permitir_cursos=False)
+        url_valida, token_login = validar_url_moodle(sesion, url_candidata)
+        if url_valida:
+            URL_BASE = url_valida
+            print(f"  ✓ Conectado a Moodle: {URL_BASE}")
+            break
+        url_candidata = None
+
+    # 2. Iniciar sesión y comprobar que realmente tengamos sesión activa
+    url_login = f"{URL_BASE}/login/index.php"
+    usuario_cfg = config["credenciales"]["usuario"]
+    contrasena_cfg = config["credenciales"]["contrasena"]
+    primer_intento = True
+
+    while True:
+        if primer_intento:
+            usuario = usuario_cfg or ""
+            while not usuario:
+                usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
+                if not usuario:
+                    print("  ! El usuario no puede estar vacío.")
+            contrasena = contrasena_cfg if contrasena_cfg is not None else pedir_contrasena("  > Contraseña (oculta): ")
+            primer_intento = False
+        else:
+            _, token_login = validar_url_moodle(sesion, URL_BASE)
+            usuario = ""
+            while not usuario:
+                usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
+                if not usuario:
+                    print("  ! El usuario no puede estar vacío.")
+            contrasena = pedir_contrasena("  > Contraseña (oculta): ")
+
+        try:
+            resp = sesion.post(
+                url_login,
+                data={"username": usuario, "password": contrasena, "logintoken": token_login},
+                timeout=25,
+                allow_redirects=True,
+            )
+        except Exception as e:
+            print(f"  ✗ Error de conexión al iniciar sesión: {e}")
+            continue
+
+        resp_minusc = resp.text.lower()
+        if "/login/" in resp.url or "loginerrors" in resp_minusc or "invalidlogin" in resp_minusc:
+            print("  ✗ Inicio de sesión fallido. Verifica usuario y contraseña.")
+            continue
+
+        try:
+            pagina_cursos = sesion.get(f"{URL_BASE}/my/courses.php", timeout=25, allow_redirects=True)
+        except Exception as e:
+            print(f"  ✗ Error al verificar la sesión: {e}")
+            continue
+
+        pc_minusc = pagina_cursos.text.lower()
+        if "/login/" in pagina_cursos.url or "logout.php?sesskey=" not in pc_minusc or "notloggedin" in pc_minusc:
+            print("  ✗ Inicio de sesión fallido. Verifica usuario y contraseña.")
+            continue
+
+        coincidencia = (
+            re.search(r'"sesskey":"([^"]+)"', pagina_cursos.text)
+            or re.search(r'M\.cfg\.sesskey\s*=\s*["\']([^"\']+)["\']', pagina_cursos.text)
+            or re.search(r'name="sesskey"\s+value="([^"]+)"', pagina_cursos.text)
+        )
+        sesskey = coincidencia.group(1) if coincidencia else ""
+        if not sesskey:
+            print("  ✗ No se pudo verificar la clave de sesión de Moodle.")
+            continue
+
+        print("  ✓ Inicio de sesión exitoso.")
+        return sesion, sesskey, pagina_cursos.text
+
+
+def _extraer_enlaces_cursos(contenedor) -> list[dict]:
+    vistos: set[int] = set()
+    cursos: list[dict] = []
+    for enlace in contenedor.select('a[href*="/course/view.php?id="]'):
+        href = enlace.get("href", "")
+        qs = parse_qs(urlparse(href).query)
+        if "id" not in qs or not qs["id"][0].isdigit():
+            continue
+        id_curso = int(qs["id"][0])
+        nombre = unicodedata.normalize("NFC", enlace.get_text(" ", strip=True))
+        if id_curso in vistos or not nombre:
+            continue
+        vistos.add(id_curso)
+        cursos.append({"id": id_curso, "nombre": nombre, "url": urljoin(URL_BASE or "", href)})
+    return cursos
+
+
+def obtener_todos_los_cursos(
+    sesion: requests.Session, sesskey: str, html_precargado: str | None = None
+) -> list[dict]:
+    if sesskey:
+        url_ajax = f"{URL_BASE}/lib/ajax/service.php?sesskey={sesskey}"
+        carga = [{
+            "index": 0,
+            "methodname": "core_course_get_enrolled_courses_by_timeline_classification",
+            "args": {
+                "offset": 0,
+                "limit": 0,
+                "classification": "all",
+                "sort": "fullname",
+                "customfieldname": "",
+                "customfieldvalue": "",
+            },
+        }]
+        try:
+            datos = sesion.post(url_ajax, json=carga, timeout=25).json()
+            if isinstance(datos, list) and datos and not datos[0].get("error"):
+                todos = datos[0].get("data", {}).get("courses", [])
+                if todos:
+                    return [
+                        {
+                            "id": c["id"],
+                            "nombre": unicodedata.normalize("NFC", c.get("fullname") or c.get("shortname") or "Sin nombre"),
+                            "url": c.get("viewurl") or f"{URL_BASE}/course/view.php?id={c['id']}",
+                        }
+                        for c in todos
+                        if "id" in c
+                    ]
+        except Exception:
+            pass
+
+    texto_html = html_precargado if html_precargado is not None else sesion.get(f"{URL_BASE}/my/courses.php", timeout=25).text
+    return _extraer_enlaces_cursos(BeautifulSoup(texto_html, "html.parser"))
+
+
+def obtener_cursos_actuales(
+    sesion: requests.Session, sesskey: str, html_precargado: str | None = None
+) -> list[dict]:
+    # Si existe la pestaña 'Semestre actual' (ej. Univalle), muestra esos cursos; si no, carga todos
+    texto_html = html_precargado if html_precargado is not None else sesion.get(f"{URL_BASE}/my/courses.php", timeout=25).text
+    sopa = BeautifulSoup(texto_html, "html.parser")
+
+    for boton_tab in sopa.select('a[role="tab"], button[role="tab"], .nav-link'):
+        if "semestre actual" in boton_tab.get_text(" ", strip=True).lower():
+            id_destino = (
+                boton_tab.get("href", "").lstrip("#")
+                or boton_tab.get("data-bs-target", "").lstrip("#")
+                or boton_tab.get("data-target", "").lstrip("#")
+                or boton_tab.get("aria-controls", "")
+            )
+            if id_destino:
+                contenedor = sopa.find(id=id_destino)
+                if contenedor:
+                    encontrados = _extraer_enlaces_cursos(contenedor)
+                    if encontrados:
+                        return encontrados
+                break
+
+    return obtener_todos_los_cursos(sesion, sesskey, html_precargado=texto_html)
+
+
+def cargar_cursos_extra(
+    cursos: list[dict],
+    sesion: requests.Session,
+    sesskey: str,
+    html_cursos: str | None,
+) -> list[dict]:
+    print("\n  ↻ Cargando el resto de los cursos...")
+    ids_actuales = {c["id"] for c in cursos}
+    todos = obtener_todos_los_cursos(sesion, sesskey, html_precargado=html_cursos)
+    resto = [c for c in todos if c["id"] not in ids_actuales]
+    return resto if resto else todos
+
+
