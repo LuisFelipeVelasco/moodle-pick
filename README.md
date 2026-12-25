@@ -77,7 +77,7 @@ You can also edit `en_version/moodle_config.json` directly:
     "password": "your_password"
   },
   "default": {
-    "base_url": "https://campusvirtual.univalle.edu.co/moodle",
+    "base_url": "url_moodel_platform", //e.g.,https://campusvirtual.univalle.edu.co/moodle
     "downloader_url": null,
     "threads": 6
   },
