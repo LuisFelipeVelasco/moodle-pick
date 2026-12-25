@@ -690,3 +690,367 @@ def cargar_cursos_extra(
     return resto if resto else todos
 
 
+# ── Detección y descarga de recursos ──────────────────────────────────────────
+
+def agregar_parametro_url(url: str, clave: str, valor: str) -> str:
+    analizada = urlparse(url)
+    qs = parse_qs(analizada.query, keep_blank_values=True)
+    qs[clave] = [valor]
+    return urlunparse(analizada._replace(query=urlencode(qs, doseq=True)))
+
+
+def extraer_url_pluginfile_incrustada(texto_html: str, url_base: str) -> str | None:
+    # Moodle suele envolver PDFs y documentos dentro de una página HTML con <object> o <iframe>
+    sopa = BeautifulSoup(texto_html, "html.parser")
+    for css, attr in (
+        ('object[data*="/pluginfile.php/"]', "data"),
+        ('iframe[src*="/pluginfile.php/"]', "src"),
+        ('embed[src*="/pluginfile.php/"]', "src"),
+        ('source[src*="/pluginfile.php/"]', "src"),
+        ('a[href*="/pluginfile.php/"]', "href"),
+    ):
+        el = sopa.select_one(css)
+        if el and el.get(attr):
+            return urljoin(url_base, el.get(attr))
+
+    m = re.search(r'(https?://[^"\'<>\s\\]+/pluginfile\.php/[^"\'<>\s\\]+)', texto_html)
+    if m:
+        return m.group(1)
+    m_rel = re.search(r'((?:/[^"\'<>\s\\]*)?/pluginfile\.php/[^"\'<>\s\\]+)', texto_html)
+    return urljoin(url_base, m_rel.group(1)) if m_rel else None
+
+
+def resolver_nombre_desde_respuesta(resp: requests.Response, nombre_respaldo: str) -> str:
+    respaldo = limpiar_nombre(corregir_codificacion(nombre_respaldo), 120)
+    nombre_archivo = None
+
+    cd = resp.headers.get("Content-Disposition", "")
+    m_utf = re.search(r"filename\*\s*=\s*UTF-8''([^;]+)", cd, re.I)
+    m_std = re.search(r'filename\s*=\s*"?([^";]+)"?', cd, re.I)
+    if m_utf:
+        crudo_utf = unquote(m_utf.group(1), encoding="utf-8", errors="replace").strip(" .")
+        if crudo_utf:
+            nombre_archivo = limpiar_nombre(crudo_utf, 120)
+    elif m_std:
+        crudo_std = corregir_codificacion(unquote(m_std.group(1).strip(), encoding="utf-8", errors="replace")).strip(" .")
+        if crudo_std:
+            nombre_archivo = limpiar_nombre(crudo_std, 120)
+
+    if not nombre_archivo or not Path(nombre_archivo).suffix:
+        nombre_ruta = unquote(Path(urlparse(resp.url).path).name, encoding="utf-8", errors="replace")
+        es_pluginfile = "/pluginfile.php/" in resp.url and nombre_ruta.lower() != "pluginfile.php"
+        if nombre_ruta and "." in nombre_ruta and (es_pluginfile or not nombre_ruta.lower().endswith(".php")):
+            nombre_archivo = limpiar_nombre(corregir_codificacion(nombre_ruta), 120)
+
+    if not nombre_archivo:
+        nombre_archivo = respaldo
+
+    if not Path(nombre_archivo).suffix:
+        tipo = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        ext = MIME_A_EXTENSION.get(tipo, "")
+        if ext:
+            nombre_archivo = limpiar_nombre(f"{nombre_archivo}{ext}", 120)
+
+    return nombre_archivo
+
+
+def resolver_metadatos_recurso(
+    sesion: requests.Session, url: str, nombre_respaldo: str
+) -> tuple[str, datetime | None, str, bool]:
+    """Consulta una actividad de Moodle para obtener su nombre real, fecha y URL directa."""
+    if "/mod/page/view.php" in url:
+        nombre = limpiar_nombre(nombre_respaldo, 115)
+        if not nombre.lower().endswith(".html"):
+            nombre += ".html"
+        return nombre, None, url, True
+    if "/mod/forum/view.php" in url:
+        nombre = limpiar_nombre(re.sub(r"^\[FORO\]\s*", "", nombre_respaldo, flags=re.I).strip() or "foro", 115)
+        if not nombre.lower().endswith(".md"):
+            nombre += ".md"
+        return nombre, None, url, True
+    if any(m in url for m in ("/mod/url/view.php", "/mod/assign/view.php", "/mod/workshop/view.php", "/mod/workshop/submission.php")):
+        return nombre_respaldo, None, url, True
+
+    url_candidata = agregar_parametro_url(url, "redirect", "1") if "/mod/resource/view.php" in url else url
+
+    for _ in range(2):
+        try:
+            with sesion.get(url_candidata, stream=True, allow_redirects=True, timeout=20) as r:
+                if getattr(r, "status_code", 200) >= 400 or "/login/" in r.url:
+                    return limpiar_nombre(nombre_respaldo, 120), None, r.url, False
+
+                tipo = r.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if tipo == "text/html" and "/pluginfile.php/" not in r.url:
+                    incrustada = extraer_url_pluginfile_incrustada(r.text, r.url)
+                    if incrustada and incrustada != url_candidata:
+                        url_candidata = incrustada
+                        continue
+                    return limpiar_nombre(nombre_respaldo, 120), None, r.url, False
+
+                nombre = resolver_nombre_desde_respuesta(r, nombre_respaldo)
+                fecha = interpretar_fecha_http(r.headers.get("Last-Modified"))
+                return nombre, fecha, r.url, True
+        except Exception:
+            break
+
+    return limpiar_nombre(nombre_respaldo, 120), None, url_candidata, False
+
+
+def extraer_fecha_seccion(el_seccion, nombre_seccion: str) -> datetime | None:
+    el_tiempo = el_seccion.select_one("time[datetime]")
+    if el_tiempo and el_tiempo.get("datetime"):
+        try:
+            return datetime.fromisoformat(el_tiempo["datetime"].replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            pass
+
+    el_resumen = el_seccion.select_one(".summary, .section-summary-text")
+    texto = f"{nombre_seccion} {el_resumen.get_text(' ', strip=True) if el_resumen else ''}"
+
+    m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", texto)
+    if m_iso:
+        try:
+            return datetime(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            pass
+
+    m_dma = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b", texto)
+    if m_dma:
+        try:
+            return datetime(int(m_dma.group(3)), int(m_dma.group(2)), int(m_dma.group(1)))
+        except ValueError:
+            pass
+
+    patron_mes = "|".join(MESES.keys())
+    m_txt = re.search(
+        rf"\b(\d{{1,2}})\s+(?:de\s+)?({patron_mes})(?:\s+(?:de\s+)?(20\d{{2}}))?\b",
+        texto.lower(),
+    )
+    if m_txt:
+        dia = int(m_txt.group(1))
+        mes = MESES[m_txt.group(2)]
+        anio = int(m_txt.group(3)) if m_txt.group(3) else datetime.now().year
+        try:
+            return datetime(anio, mes, dia)
+        except ValueError:
+            pass
+
+    return None
+
+
+def extraer_titulo_seccion_limpio(sec) -> str:
+    # Limpia textos auxiliares de Moodle ("Seleccionar sección ... Colapsar Expandir ...")
+    el_titulo = sec.select_one(
+        ".sectionname a, .sectionname, h3.sectionname, [data-for='section_title'] a, "
+        "[data-for='section_title'], h2, h3"
+    )
+    if not el_titulo:
+        return "General"
+
+    crudo = el_titulo.get_text(" ", strip=True)
+    crudo = re.sub(r"^\s*(Seleccionar sección|Select section)\s+", "", crudo, flags=re.I)
+    crudo = re.split(r"\s+(?:Colapsar|Expandir|Collapse|Expand)\b", crudo, maxsplit=1, flags=re.I)[0]
+    return re.sub(r"\s+", " ", crudo).strip() or "General"
+
+
+def obtener_archivos_curso(
+    sesion: requests.Session,
+    url_curso: str,
+    *_sin_uso,
+    html_precargado: str | None = None,
+) -> list[dict]:
+    """Escanea la página del curso en modo rápido sin descargar las extensiones de todo por adelantado."""
+    if html_precargado is None:
+        resp = sesion.get(url_curso, timeout=25)
+        if "/login/" in resp.url:
+            raise SystemExit("  ✗ La sesión expiró. Vuelve a ejecutar el programa.")
+        html_curso = resp.text
+    else:
+        html_curso = html_precargado
+
+    sopa = BeautifulSoup(html_curso, "html.parser")
+    secciones = sopa.select("li.section, div.course-section, [data-for='section']") or [sopa]
+
+    por_seccion: list[tuple[datetime | None, list[dict]]] = []
+    urls_vistas: set[str] = set()
+
+    for idx_sec, sec in enumerate(secciones):
+        nombre_sec = extraer_titulo_seccion_limpio(sec)
+        fecha_sec = extraer_fecha_seccion(sec, nombre_sec)
+        elementos: list[dict] = []
+
+        # Un solo recorrido conserva el orden exacto de arriba hacia abajo tal como aparece en Moodle
+        for enlace in sec.find_all("a", href=True):
+            href_crudo = enlace["href"]
+            href = urljoin(url_curso, href_crudo)
+            href_limpio = urlunparse(urlparse(href)._replace(fragment=""))
+
+            if "/mod/folder/view.php" in href_limpio:
+                if href_limpio in urls_vistas:
+                    continue
+                urls_vistas.add(href_limpio)
+                try:
+                    rc = sesion.get(href_limpio, timeout=20)
+                    if "/login/" in rc.url:
+                        continue
+                    sopa_carpeta = BeautifulSoup(rc.text, "html.parser")
+                    for fa in sopa_carpeta.select('a[href*="/pluginfile.php/"]'):
+                        furl = urljoin(href_limpio, fa.get("href", ""))
+                        if furl in urls_vistas:
+                            continue
+                        urls_vistas.add(furl)
+                        elementos.append({
+                            "url": furl,
+                            "etiqueta": fa.get_text(" ", strip=True) or "archivo",
+                            "seccion": nombre_sec,
+                            "orden_seccion": idx_sec,
+                            "fecha_sec": fecha_sec,
+                            "tipo": "archivo",
+                        })
+                except Exception:
+                    pass
+                continue
+
+            for marcador, patron_ruido, prefijo, respaldo, tipo in _TIPOS_ACTIVIDAD:
+                if marcador in href_limpio:
+                    if href_limpio not in urls_vistas:
+                        urls_vistas.add(href_limpio)
+                        etiqueta_cruda = re.sub(
+                            rf"\s+({patron_ruido})$", "", enlace.get_text(" ", strip=True), flags=re.I
+                        ).strip()
+                        elementos.append({
+                            "url": href_limpio,
+                            "etiqueta": f"{prefijo}{etiqueta_cruda or respaldo}",
+                            "seccion": nombre_sec,
+                            "orden_seccion": idx_sec,
+                            "fecha_sec": fecha_sec,
+                            "tipo": tipo,
+                        })
+                    break
+
+        if elementos:
+            por_seccion.append((fecha_sec, elementos))
+
+    # Si una sección no muestra fecha en el HTML, sondea 1-2 elementos en paralelo para tomar Last-Modified
+    sin_fecha = [elems for fecha_sec, elems in por_seccion if fecha_sec is None]
+    if sin_fecha:
+        def _sondear_fecha(elems: list[dict]) -> datetime:
+            for muestra in elems[:2]:
+                _, fp, _, _ = resolver_metadatos_recurso(sesion, muestra["url"], muestra["etiqueta"])
+                if fp:
+                    return fp
+            return datetime.now()
+
+        for elems, fecha_sondeo in zip(sin_fecha, ejecutar_en_paralelo(_sondear_fecha, sin_fecha)):
+            for el in elems:
+                el["fecha_sec"] = fecha_sondeo
+
+    crudos = [el for _, elems in por_seccion for el in elems]
+    print(f"  ✓ Cargados {len(crudos)} recurso(s) (modo rápido).")
+    return [
+        {
+            "nombre": limpiar_nombre(el["etiqueta"], 120),
+            "url": el["url"],
+            "seccion": el["seccion"],
+            "orden_seccion": el["orden_seccion"],
+            "orden_item": idx,
+            "fecha": el["fecha_sec"],
+            "tipo": el["tipo"],
+            "resuelto": el["tipo"] in ("enlace", "tarea", "foro", "taller", "entrega"),
+        }
+        for idx, el in enumerate(crudos)
+    ]
+
+
+def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destino: Path) -> Path:
+    r = sesion.get(url_pagina, allow_redirects=True, timeout=30)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("La sesión expiró al descargar la página.")
+    sopa = BeautifulSoup(r.text, "html.parser")
+    contenido = (
+        sopa.select_one("#region-main .generalbox.centerclearfix")
+        or sopa.select_one("#region-main .generalbox")
+        or sopa.select_one("#region-main .no-overflow")
+        or sopa.select_one("[role='main']")
+        or sopa.body
+    )
+    if destino.suffix.lower() != ".html":
+        destino = destino.with_suffix(".html")
+    titulo = html_lib.escape(destino.stem)
+    html_interno = str(contenido) if contenido else r.text
+    doc = (
+        "<!DOCTYPE html>\n"
+        f'<html lang="es"><head><meta charset="utf-8"><title>{titulo}</title>'
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;"
+        "margin:2rem auto;padding:0 1rem;line-height:1.6;color:#222}"
+        "img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}"
+        "td,th{border:1px solid #ddd;padding:6px 10px}</style></head><body>"
+        f"<h1>{titulo}</h1>\n{html_interno}\n</body></html>\n"
+    )
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    destino.write_text(doc, encoding="utf-8")
+    return destino
+
+
+def descargar_archivo(sesion: requests.Session, url_archivo: str, destino: Path) -> Path:
+    """
+    Descarga un archivo por bloques y crea su carpeta padre únicamente tras confirmar contenido
+    válido, evitando dejar carpetas vacías si ocurre un error o el usuario retrocede.
+    """
+    if "/mod/page/view.php" in url_archivo:
+        return guardar_pagina_moodle_html(sesion, url_archivo, destino)
+
+    url_objetivo = url_archivo
+    for _ in range(2):
+        with sesion.get(url_objetivo, stream=True, allow_redirects=True, timeout=60) as r:
+            r.raise_for_status()
+            if "/login/" in r.url:
+                raise RuntimeError("La sesión expiró al descargar el archivo.")
+
+            tipo = r.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if tipo == "text/html" and "/pluginfile.php/" not in r.url:
+                incrustada = extraer_url_pluginfile_incrustada(r.text, r.url)
+                if incrustada and incrustada != url_objetivo:
+                    url_objetivo = incrustada
+                    continue
+                raise RuntimeError("La URL devolvió una página HTML en lugar de un archivo.")
+
+            resuelto = resolver_nombre_desde_respuesta(r, destino.name)
+            if Path(resuelto).suffix:
+                destino = destino.with_name(resuelto)
+
+            bloques = r.iter_content(chunk_size=8192)
+            primer_bloque = next(bloques, b"")
+
+            # Detección por firma binaria si ni las cabeceras ni la URL traían extensión
+            if not destino.suffix and primer_bloque:
+                for firma, ext in (
+                    (b"%PDF", ".pdf"),
+                    (b"\x89PNG", ".png"),
+                    (b"\xff\xd8\xff", ".jpg"),
+                    (b"GIF8", ".gif"),
+                    (b"PK\x03\x04", ".zip"),
+                    (b"Rar!\x1a\x07", ".rar"),
+                    (b"7z\xbc\xaf\x27\x1c", ".7z"),
+                    (b"\x1f\x8b", ".gz"),
+                    (b"BZh", ".bz2"),
+                    (b"\xfd7zXZ\x00", ".xz"),
+                    (b"SQLite format 3\x00", ".sqlite"),
+                ):
+                    if primer_bloque.startswith(firma):
+                        destino = destino.with_suffix(ext)
+                        break
+
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            with open(destino, "wb") as f:
+                if primer_bloque:
+                    f.write(primer_bloque)
+                for bloque in bloques:
+                    if bloque:
+                        f.write(bloque)
+            return destino
+
+    raise RuntimeError("No se pudo resolver una URL descargable.")
+
+

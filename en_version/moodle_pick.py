@@ -690,3 +690,367 @@ def load_extra_courses(
     return rest if rest else all_enrolled
 
 
+# ── Resource discovery & downloading ─────────────────────────────────────────
+
+def add_query_param(url: str, key: str, value: str) -> str:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    qs[key] = [value]
+    return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+
+
+def extract_embedded_pluginfile_url(html_text: str, base_url: str) -> str | None:
+    # Moodle often wraps PDFs/Office files inside an HTML page with an <object> or <iframe>
+    soup = BeautifulSoup(html_text, "html.parser")
+    for css, attr in (
+        ('object[data*="/pluginfile.php/"]', "data"),
+        ('iframe[src*="/pluginfile.php/"]', "src"),
+        ('embed[src*="/pluginfile.php/"]', "src"),
+        ('source[src*="/pluginfile.php/"]', "src"),
+        ('a[href*="/pluginfile.php/"]', "href"),
+    ):
+        el = soup.select_one(css)
+        if el and el.get(attr):
+            return urljoin(base_url, el.get(attr))
+
+    m = re.search(r'(https?://[^"\'<>\s\\]+/pluginfile\.php/[^"\'<>\s\\]+)', html_text)
+    if m:
+        return m.group(1)
+    m_rel = re.search(r'((?:/[^"\'<>\s\\]*)?/pluginfile\.php/[^"\'<>\s\\]+)', html_text)
+    return urljoin(base_url, m_rel.group(1)) if m_rel else None
+
+
+def resolve_name_from_response(resp: requests.Response, fallback_name: str) -> str:
+    fallback = clean_name(fix_mojibake(fallback_name), 120)
+    filename = None
+
+    cd = resp.headers.get("Content-Disposition", "")
+    m_utf = re.search(r"filename\*\s*=\s*UTF-8''([^;]+)", cd, re.I)
+    m_std = re.search(r'filename\s*=\s*"?([^";]+)"?', cd, re.I)
+    if m_utf:
+        raw_utf = unquote(m_utf.group(1), encoding="utf-8", errors="replace").strip(" .")
+        if raw_utf:
+            filename = clean_name(raw_utf, 120)
+    elif m_std:
+        raw_std = fix_mojibake(unquote(m_std.group(1).strip(), encoding="utf-8", errors="replace")).strip(" .")
+        if raw_std:
+            filename = clean_name(raw_std, 120)
+
+    if not filename or not Path(filename).suffix:
+        path_name = unquote(Path(urlparse(resp.url).path).name, encoding="utf-8", errors="replace")
+        is_pluginfile = "/pluginfile.php/" in resp.url and path_name.lower() != "pluginfile.php"
+        if path_name and "." in path_name and (is_pluginfile or not path_name.lower().endswith(".php")):
+            filename = clean_name(fix_mojibake(path_name), 120)
+
+    if not filename:
+        filename = fallback
+
+    if not Path(filename).suffix:
+        ctype = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        ext = MIME_TO_EXT.get(ctype, "")
+        if ext:
+            filename = clean_name(f"{filename}{ext}", 120)
+
+    return filename
+
+
+def resolve_resource_metadata(
+    session: requests.Session, url: str, fallback_name: str
+) -> tuple[str, datetime | None, str, bool]:
+    """Probe a Moodle activity URL to discover its real filename, date, and direct download URL."""
+    if "/mod/page/view.php" in url:
+        name = clean_name(fallback_name, 115)
+        if not name.lower().endswith(".html"):
+            name += ".html"
+        return name, None, url, True
+    if "/mod/forum/view.php" in url:
+        name = clean_name(re.sub(r"^\[FORUM\]\s*", "", fallback_name, flags=re.I).strip() or "forum", 115)
+        if not name.lower().endswith(".md"):
+            name += ".md"
+        return name, None, url, True
+    if any(m in url for m in ("/mod/url/view.php", "/mod/assign/view.php", "/mod/workshop/view.php", "/mod/workshop/submission.php")):
+        return fallback_name, None, url, True
+
+    candidate_url = add_query_param(url, "redirect", "1") if "/mod/resource/view.php" in url else url
+
+    for _ in range(2):
+        try:
+            with session.get(candidate_url, stream=True, allow_redirects=True, timeout=20) as r:
+                if getattr(r, "status_code", 200) >= 400 or "/login/" in r.url:
+                    return clean_name(fallback_name, 120), None, r.url, False
+
+                ctype = r.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if ctype == "text/html" and "/pluginfile.php/" not in r.url:
+                    embedded = extract_embedded_pluginfile_url(r.text, r.url)
+                    if embedded and embedded != candidate_url:
+                        candidate_url = embedded
+                        continue
+                    return clean_name(fallback_name, 120), None, r.url, False
+
+                filename = resolve_name_from_response(r, fallback_name)
+                file_dt = parse_http_date(r.headers.get("Last-Modified"))
+                return filename, file_dt, r.url, True
+        except Exception:
+            break
+
+    return clean_name(fallback_name, 120), None, candidate_url, False
+
+
+def extract_date_from_section(sec_el, sec_name: str) -> datetime | None:
+    t_el = sec_el.select_one("time[datetime]")
+    if t_el and t_el.get("datetime"):
+        try:
+            return datetime.fromisoformat(t_el["datetime"].replace("Z", "+00:00")).replace(tzinfo=None)
+        except Exception:
+            pass
+
+    summary_el = sec_el.select_one(".summary, .section-summary-text")
+    text = f"{sec_name} {summary_el.get_text(' ', strip=True) if summary_el else ''}"
+
+    m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text)
+    if m_iso:
+        try:
+            return datetime(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            pass
+
+    m_dmy = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2})\b", text)
+    if m_dmy:
+        try:
+            return datetime(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
+        except ValueError:
+            pass
+
+    month_pat = "|".join(MONTHS.keys())
+    m_txt = re.search(
+        rf"\b(\d{{1,2}})\s+(?:de\s+)?({month_pat})(?:\s+(?:de\s+)?(20\d{{2}}))?\b",
+        text.lower(),
+    )
+    if m_txt:
+        day = int(m_txt.group(1))
+        month = MONTHS[m_txt.group(2)]
+        year = int(m_txt.group(3)) if m_txt.group(3) else datetime.now().year
+        try:
+            return datetime(year, month, day)
+        except ValueError:
+            pass
+
+    return None
+
+
+def extract_clean_section_title(sec) -> str:
+    # Strip Moodle's accessibility noise ("Seleccionar sección ... Colapsar Expandir ...")
+    title_el = sec.select_one(
+        ".sectionname a, .sectionname, h3.sectionname, [data-for='section_title'] a, "
+        "[data-for='section_title'], h2, h3"
+    )
+    if not title_el:
+        return "General"
+
+    raw = title_el.get_text(" ", strip=True)
+    raw = re.sub(r"^\s*(Seleccionar sección|Select section)\s+", "", raw, flags=re.I)
+    raw = re.split(r"\s+(?:Colapsar|Expandir|Collapse|Expand)\b", raw, maxsplit=1, flags=re.I)[0]
+    return re.sub(r"\s+", " ", raw).strip() or "General"
+
+
+def fetch_course_files(
+    session: requests.Session,
+    course_url: str,
+    *_unused,
+    prefetched_html: str | None = None,
+) -> list[dict]:
+    """Scan a course page in fast mode without resolving every file's extension upfront."""
+    if prefetched_html is None:
+        resp = session.get(course_url, timeout=25)
+        if "/login/" in resp.url:
+            raise SystemExit("  ✗ Session expired. Please run the script again.")
+        course_html = resp.text
+    else:
+        course_html = prefetched_html
+
+    soup = BeautifulSoup(course_html, "html.parser")
+    sections = soup.select("li.section, div.course-section, [data-for='section']") or [soup]
+
+    per_section: list[tuple[datetime | None, list[dict]]] = []
+    seen_urls: set[str] = set()
+
+    for sec_idx, sec in enumerate(sections):
+        sec_name = extract_clean_section_title(sec)
+        sec_dt = extract_date_from_section(sec, sec_name)
+        sec_items: list[dict] = []
+
+        # Single-pass walk keeps the exact top-to-bottom order shown on the Moodle page
+        for a in sec.find_all("a", href=True):
+            raw_href = a["href"]
+            href = urljoin(course_url, raw_href)
+            clean_href = urlunparse(urlparse(href)._replace(fragment=""))
+
+            if "/mod/folder/view.php" in clean_href:
+                if clean_href in seen_urls:
+                    continue
+                seen_urls.add(clean_href)
+                try:
+                    fr = session.get(clean_href, timeout=20)
+                    if "/login/" in fr.url:
+                        continue
+                    fsoup = BeautifulSoup(fr.text, "html.parser")
+                    for fa in fsoup.select('a[href*="/pluginfile.php/"]'):
+                        furl = urljoin(clean_href, fa.get("href", ""))
+                        if furl in seen_urls:
+                            continue
+                        seen_urls.add(furl)
+                        sec_items.append({
+                            "url": furl,
+                            "label": fa.get_text(" ", strip=True) or "file",
+                            "section": sec_name,
+                            "section_order": sec_idx,
+                            "sec_dt": sec_dt,
+                            "kind": "file",
+                        })
+                except Exception:
+                    pass
+                continue
+
+            for marker, strip_pat, prefix, fallback, kind in _ACTIVITY_SPECS:
+                if marker in clean_href:
+                    if clean_href not in seen_urls:
+                        seen_urls.add(clean_href)
+                        raw_label = re.sub(
+                            rf"\s+({strip_pat})$", "", a.get_text(" ", strip=True), flags=re.I
+                        ).strip()
+                        sec_items.append({
+                            "url": clean_href,
+                            "label": f"{prefix}{raw_label or fallback}",
+                            "section": sec_name,
+                            "section_order": sec_idx,
+                            "sec_dt": sec_dt,
+                            "kind": kind,
+                        })
+                    break
+
+        if sec_items:
+            per_section.append((sec_dt, sec_items))
+
+    # For sections without a visible date in the HTML, probe 1-2 items in parallel for Last-Modified
+    undated = [items for sec_dt, items in per_section if sec_dt is None]
+    if undated:
+        def _probe_date(items: list[dict]) -> datetime:
+            for sample in items[:2]:
+                _, dt, _, _ = resolve_resource_metadata(session, sample["url"], sample["label"])
+                if dt:
+                    return dt
+            return datetime.now()
+
+        for items, probed_dt in zip(undated, run_parallel(_probe_date, undated)):
+            for it in items:
+                it["sec_dt"] = probed_dt
+
+    raw_items = [it for _, items in per_section for it in items]
+    print(f"  ✓ Loaded {len(raw_items)} resource(s) (fast mode).")
+    return [
+        {
+            "filename": clean_name(it["label"], 120),
+            "fileurl": it["url"],
+            "section": it["section"],
+            "section_order": it["section_order"],
+            "item_order": idx,
+            "file_dt": it["sec_dt"],
+            "kind": it["kind"],
+            "resolved": it["kind"] in ("link", "assignment", "forum", "workshop", "submission"),
+        }
+        for idx, it in enumerate(raw_items)
+    ]
+
+
+def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) -> Path:
+    r = session.get(page_url, allow_redirects=True, timeout=30)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("Session expired while downloading page.")
+    soup = BeautifulSoup(r.text, "html.parser")
+    content = (
+        soup.select_one("#region-main .generalbox.centerclearfix")
+        or soup.select_one("#region-main .generalbox")
+        or soup.select_one("#region-main .no-overflow")
+        or soup.select_one("[role='main']")
+        or soup.body
+    )
+    if dest.suffix.lower() != ".html":
+        dest = dest.with_suffix(".html")
+    title = html_lib.escape(dest.stem)
+    inner_html = str(content) if content else r.text
+    doc = (
+        "<!DOCTYPE html>\n"
+        f'<html lang="es"><head><meta charset="utf-8"><title>{title}</title>'
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;"
+        "margin:2rem auto;padding:0 1rem;line-height:1.6;color:#222}"
+        "img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}"
+        "td,th{border:1px solid #ddd;padding:6px 10px}</style></head><body>"
+        f"<h1>{title}</h1>\n{inner_html}\n</body></html>\n"
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(doc, encoding="utf-8")
+    return dest
+
+
+def download_file(session: requests.Session, fileurl: str, dest: Path) -> Path:
+    """
+    Stream a file to disk, creating its parent folder only after confirming valid content
+    so backing out or hitting an error never leaves empty folders behind.
+    """
+    if "/mod/page/view.php" in fileurl:
+        return save_moodle_page_html(session, fileurl, dest)
+
+    target_url = fileurl
+    for _ in range(2):
+        with session.get(target_url, stream=True, allow_redirects=True, timeout=60) as r:
+            r.raise_for_status()
+            if "/login/" in r.url:
+                raise RuntimeError("Session expired while downloading file.")
+
+            ctype = r.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype == "text/html" and "/pluginfile.php/" not in r.url:
+                embedded = extract_embedded_pluginfile_url(r.text, r.url)
+                if embedded and embedded != target_url:
+                    target_url = embedded
+                    continue
+                raise RuntimeError("Returned an HTML page instead of a file.")
+
+            resolved = resolve_name_from_response(r, dest.name)
+            if Path(resolved).suffix:
+                dest = dest.with_name(resolved)
+
+            chunks = r.iter_content(chunk_size=8192)
+            first_chunk = next(chunks, b"")
+
+            # Fallback magic-byte sniffing if headers and URL had no extension
+            if not dest.suffix and first_chunk:
+                for sig, ext in (
+                    (b"%PDF", ".pdf"),
+                    (b"\x89PNG", ".png"),
+                    (b"\xff\xd8\xff", ".jpg"),
+                    (b"GIF8", ".gif"),
+                    (b"PK\x03\x04", ".zip"),
+                    (b"Rar!\x1a\x07", ".rar"),
+                    (b"7z\xbc\xaf\x27\x1c", ".7z"),
+                    (b"\x1f\x8b", ".gz"),
+                    (b"BZh", ".bz2"),
+                    (b"\xfd7zXZ\x00", ".xz"),
+                    (b"SQLite format 3\x00", ".sqlite"),
+                ):
+                    if first_chunk.startswith(sig):
+                        dest = dest.with_suffix(ext)
+                        break
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(dest, "wb") as f:
+                if first_chunk:
+                    f.write(first_chunk)
+                for chunk in chunks:
+                    if chunk:
+                        f.write(chunk)
+            return dest
+
+    raise RuntimeError("Could not resolve a downloadable file URL.")
+
+
