@@ -158,16 +158,9 @@ _TIPOS_ACTIVIDAD = (
     ("/mod/workshop/submission.php", r"Entrega|Submission", "[ENTREGA] ", "entrega", "entrega"),
 )
 
-_SELECTOR_DESCARGABLES = (
-    'a[href*="/mod/resource/view.php"], '
-    'a[href*="/pluginfile.php/"], '
-    'a[href*="/mod/folder/view.php"], '
-    'a[href*="/mod/page/view.php"], '
-    'a[href*="/mod/url/view.php"], '
-    'a[href*="/mod/assign/view.php"], '
-    'a[href*="/mod/forum/view.php"], '
-    'a[href*="/mod/workshop/view.php"], '
-    'a[href*="/mod/workshop/submission.php"]'
+_SELECTOR_DESCARGABLES = ", ".join(
+    f'a[href*="{marcador}"]'
+    for marcador in (*(esp[0] for esp in _TIPOS_ACTIVIDAD), "/mod/folder/view.php")
 )
 
 ATRAS = object()
@@ -549,7 +542,7 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
         )
     })
 
-    imprimir_encabezado("Descargador de Moodle")
+    imprimir_encabezado("moodle-pick")
     print(f"│  Configuración: {RUTA_CONFIG}")
     print(f"│  Hilos: {HILOS} | Carpeta raíz: {DIR_TRABAJO}")
     imprimir_pie("salir = terminar")
@@ -576,19 +569,18 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
     while True:
         if primer_intento:
             usuario = usuario_cfg or ""
-            while not usuario:
-                usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
-                if not usuario:
-                    print(c_rojo("  ! El usuario no puede estar vacío."))
-            contrasena = contrasena_cfg if contrasena_cfg is not None else pedir_contrasena("  > Contraseña (oculta): ")
+            contrasena = contrasena_cfg
             primer_intento = False
         else:
             _, token_login = validar_url_moodle(sesion, URL_BASE)
             usuario = ""
-            while not usuario:
-                usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
-                if not usuario:
-                    print(c_rojo("  ! El usuario no puede estar vacío."))
+            contrasena = None
+
+        while not usuario:
+            usuario = pedir_entrada("\n  > Usuario (código): ", permitir_cursos=False)
+            if not usuario:
+                print(c_rojo("  ! El usuario no puede estar vacío."))
+        if contrasena is None:
             contrasena = pedir_contrasena("  > Contraseña (oculta): ")
 
         try:
@@ -1046,63 +1038,8 @@ def _html_a_markdown(el) -> str:
 
 def guardar_tarea(sesion: requests.Session, url_tarea: str, etiqueta: str, dir_destino: Path) -> Path:
     """Guarda una tarea en su propia subcarpeta con instrucciones.md, links.md, adjuntos e imágenes."""
-    r = sesion.get(url_tarea, allow_redirects=True, timeout=25)
-    r.raise_for_status()
-    if "/login/" in r.url:
-        raise RuntimeError("La sesión expiró al leer la tarea.")
-
-    sopa = BeautifulSoup(r.text, "html.parser")
     titulo_crudo = re.sub(r"^\[TAREA\]\s*", "", etiqueta, flags=re.I).strip() or "Tarea"
-    h1 = sopa.select_one("#region-main h1, #region-main h2")
-    titulo = titulo_crudo or (h1.get_text(" ", strip=True) if h1 else "Tarea")
-    carpeta = dir_destino / limpiar_nombre(titulo, 90)
-    carpeta.mkdir(parents=True, exist_ok=True)
-
-    el_fechas = sopa.select_one('[data-region="activity-dates"], .activity-dates')
-    el_intro = (
-        sopa.select_one("#intro")
-        or sopa.select_one(".activity-description")
-        or sopa.select_one("#region-main .generalbox")
-    )
-    partes = [f"# {titulo}\n"]
-    if el_fechas:
-        partes.append("\n**Fechas:**\n" + el_fechas.get_text("\n", strip=True) + "\n")
-    partes.append(f"\n**Origen:** {url_tarea}\n")
-    if el_intro:
-        partes.append("\n## Instrucciones\n\n" + _html_a_markdown(el_intro) + "\n")
-    (carpeta / "instrucciones.md").write_text("\n".join(partes), encoding="utf-8")
-
-    if el_intro:
-        for a in el_intro.select("a[href]"):
-            href_crudo = a["href"].strip()
-            if not href_crudo or href_crudo.startswith("#") or href_crudo.lower().startswith(("mailto:", "javascript:", "tel:")):
-                continue
-            href = urljoin(url_tarea, href_crudo)
-            if "/pluginfile.php/" in href:
-                continue
-            guardar_enlace_en_md(carpeta, a.get_text(" ", strip=True) or href, href)
-
-    urls_archivos: list[tuple[str, str]] = []
-    vistas: set[str] = set()
-    alcance = sopa.select_one("#region-main") or sopa
-    for a in alcance.select('a[href*="/pluginfile.php/"]'):
-        furl = urljoin(url_tarea, a["href"])
-        if furl not in vistas:
-            vistas.add(furl)
-            urls_archivos.append((furl, a.get_text(" ", strip=True) or "adjunto"))
-    if el_intro:
-        for idx_img, img in enumerate(el_intro.select('img[src*="/pluginfile.php/"]'), start=1):
-            iurl = urljoin(url_tarea, img["src"])
-            if iurl not in vistas:
-                vistas.add(iurl)
-                urls_archivos.append((iurl, img.get("alt") or f"imagen_{idx_img}"))
-
-    for furl, flabel in urls_archivos:
-        try:
-            descargar_archivo(sesion, furl, carpeta / limpiar_nombre(flabel, 100))
-        except Exception:
-            pass
-
+    carpeta, _ = _guardar_carpeta_actividad(sesion, url_tarea, titulo_crudo, dir_destino, "instrucciones.md", "Instrucciones")
     return carpeta
 
 
@@ -1114,7 +1051,7 @@ def _guardar_carpeta_actividad(
     nombre_md: str,
     encabezado_seccion: str,
 ) -> tuple[Path, BeautifulSoup]:
-    """Auxiliar compartido para guardar un taller o entrega como carpeta con Markdown, enlaces y archivos."""
+    """Auxiliar compartido para guardar una tarea, taller o entrega como carpeta con Markdown, enlaces y archivos."""
     r = sesion.get(url_pagina, allow_redirects=True, timeout=25)
     r.raise_for_status()
     if "/login/" in r.url:

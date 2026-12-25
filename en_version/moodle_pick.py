@@ -158,16 +158,9 @@ _ACTIVITY_SPECS = (
     ("/mod/workshop/submission.php", r"Entrega|Submission", "[SUBMISSION] ", "submission", "submission"),
 )
 
-_DOWNLOADABLE_SELECTOR = (
-    'a[href*="/mod/resource/view.php"], '
-    'a[href*="/pluginfile.php/"], '
-    'a[href*="/mod/folder/view.php"], '
-    'a[href*="/mod/page/view.php"], '
-    'a[href*="/mod/url/view.php"], '
-    'a[href*="/mod/assign/view.php"], '
-    'a[href*="/mod/forum/view.php"], '
-    'a[href*="/mod/workshop/view.php"], '
-    'a[href*="/mod/workshop/submission.php"]'
+_DOWNLOADABLE_SELECTOR = ", ".join(
+    f'a[href*="{marker}"]'
+    for marker in (*(spec[0] for spec in _ACTIVITY_SPECS), "/mod/folder/view.php")
 )
 
 BACK = object()
@@ -549,7 +542,7 @@ def make_session(cfg: dict) -> tuple[requests.Session, str, str]:
         )
     })
 
-    print_header("Moodle Downloader")
+    print_header("moodle-pick")
     print(f"│  Config:  {CONFIG_PATH}")
     print(f"│  Threads: {THREADS} | Root: {WORK_DIR}")
     print_footer("exit = quit")
@@ -576,19 +569,18 @@ def make_session(cfg: dict) -> tuple[requests.Session, str, str]:
     while True:
         if first_try:
             username = cfg_user or ""
-            while not username:
-                username = ask_input("\n  > Username: ", allow_courses=False)
-                if not username:
-                    print(c_red("  ! Username cannot be empty."))
-            password = cfg_pass if cfg_pass is not None else ask_password("  > Password (hidden): ")
+            password = cfg_pass
             first_try = False
         else:
             _, login_token = validate_moodle_url(s, BASE_URL)
             username = ""
-            while not username:
-                username = ask_input("\n  > Username: ", allow_courses=False)
-                if not username:
-                    print(c_red("  ! Username cannot be empty."))
+            password = None
+
+        while not username:
+            username = ask_input("\n  > Username: ", allow_courses=False)
+            if not username:
+                print(c_red("  ! Username cannot be empty."))
+        if password is None:
             password = ask_password("  > Password (hidden): ")
 
         try:
@@ -1046,63 +1038,8 @@ def _html_to_markdown(el) -> str:
 
 def save_assignment(session: requests.Session, assign_url: str, label: str, dest_dir: Path) -> Path:
     """Save an assignment into its own subfolder with instructions.md, links.md, attachments, and images."""
-    r = session.get(assign_url, allow_redirects=True, timeout=25)
-    r.raise_for_status()
-    if "/login/" in r.url:
-        raise RuntimeError("Session expired while reading assignment.")
-
-    soup = BeautifulSoup(r.text, "html.parser")
     raw_title = re.sub(r"^\[ASSIGN\]\s*", "", label, flags=re.I).strip() or "Assignment"
-    h1 = soup.select_one("#region-main h1, #region-main h2")
-    title = raw_title or (h1.get_text(" ", strip=True) if h1 else "Assignment")
-    folder = dest_dir / clean_name(title, 90)
-    folder.mkdir(parents=True, exist_ok=True)
-
-    dates_el = soup.select_one('[data-region="activity-dates"], .activity-dates')
-    intro_el = (
-        soup.select_one("#intro")
-        or soup.select_one(".activity-description")
-        or soup.select_one("#region-main .generalbox")
-    )
-    md_parts = [f"# {title}\n"]
-    if dates_el:
-        md_parts.append("\n**Dates:**\n" + dates_el.get_text("\n", strip=True) + "\n")
-    md_parts.append(f"\n**Source:** {assign_url}\n")
-    if intro_el:
-        md_parts.append("\n## Instructions\n\n" + _html_to_markdown(intro_el) + "\n")
-    (folder / "instructions.md").write_text("\n".join(md_parts), encoding="utf-8")
-
-    if intro_el:
-        for a in intro_el.select("a[href]"):
-            raw_href = a["href"].strip()
-            if not raw_href or raw_href.startswith("#") or raw_href.lower().startswith(("mailto:", "javascript:", "tel:")):
-                continue
-            href = urljoin(assign_url, raw_href)
-            if "/pluginfile.php/" in href:
-                continue
-            save_link_to_md(folder, a.get_text(" ", strip=True) or href, href)
-
-    file_urls: list[tuple[str, str]] = []
-    seen_furls: set[str] = set()
-    scope = soup.select_one("#region-main") or soup
-    for a in scope.select('a[href*="/pluginfile.php/"]'):
-        furl = urljoin(assign_url, a["href"])
-        if furl not in seen_furls:
-            seen_furls.add(furl)
-            file_urls.append((furl, a.get_text(" ", strip=True) or "attachment"))
-    if intro_el:
-        for idx_img, img in enumerate(intro_el.select('img[src*="/pluginfile.php/"]'), start=1):
-            iurl = urljoin(assign_url, img["src"])
-            if iurl not in seen_furls:
-                seen_furls.add(iurl)
-                file_urls.append((iurl, img.get("alt") or f"image_{idx_img}"))
-
-    for furl, flabel in file_urls:
-        try:
-            download_file(session, furl, folder / clean_name(flabel, 100))
-        except Exception:
-            pass
-
+    folder, _ = _save_activity_folder(session, assign_url, raw_title, dest_dir, "instructions.md", "Instructions")
     return folder
 
 
@@ -1114,7 +1051,7 @@ def _save_activity_folder(
     md_filename: str,
     section_heading: str,
 ) -> tuple[Path, BeautifulSoup]:
-    """Shared helper to save a Moodle activity page (workshop/submission) as a folder with Markdown, links, and files."""
+    """Shared helper to save a Moodle activity page (assignment/workshop/submission) as a folder with Markdown, links, and files."""
     r = session.get(page_url, allow_redirects=True, timeout=25)
     r.raise_for_status()
     if "/login/" in r.url:
