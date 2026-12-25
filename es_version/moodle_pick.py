@@ -984,6 +984,325 @@ def guardar_enlace_en_md(dir_destino: Path, nombre: str, enlace: str) -> Path:
     return ruta_md
 
 
+def _html_a_markdown(el) -> str:
+    if el is None:
+        return ""
+    texto = str(el)
+    texto = re.sub(r"<br\s*/?>", "\n", texto, flags=re.I)
+    texto = re.sub(r"</p>|</div>|</li>|</tr>", "\n", texto, flags=re.I)
+    texto = re.sub(r"<li[^>]*>", "- ", texto, flags=re.I)
+    texto = re.sub(
+        r"<h[1-6][^>]*>(.*?)</h[1-6]>",
+        lambda m: f"\n## {re.sub(r'<[^>]+>', '', m.group(1)).strip()}\n",
+        texto,
+        flags=re.I | re.S,
+    )
+    texto = re.sub(
+        r"<a[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+        lambda m: f"[{re.sub(r'<[^>]+>', '', m.group(2)).strip() or m.group(1)}]({m.group(1)})",
+        texto,
+        flags=re.I | re.S,
+    )
+    texto = re.sub(r"<[^>]+>", "", texto)
+    lineas = [ln.strip() for ln in html_lib.unescape(texto).splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lineas)).strip()
+
+
+def guardar_tarea(sesion: requests.Session, url_tarea: str, etiqueta: str, dir_destino: Path) -> Path:
+    """Guarda una tarea en su propia subcarpeta con instrucciones.md, links.md, adjuntos e imágenes."""
+    r = sesion.get(url_tarea, allow_redirects=True, timeout=25)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("La sesión expiró al leer la tarea.")
+
+    sopa = BeautifulSoup(r.text, "html.parser")
+    titulo_crudo = re.sub(r"^\[TAREA\]\s*", "", etiqueta, flags=re.I).strip() or "Tarea"
+    h1 = sopa.select_one("#region-main h1, #region-main h2")
+    titulo = titulo_crudo or (h1.get_text(" ", strip=True) if h1 else "Tarea")
+    carpeta = dir_destino / limpiar_nombre(titulo, 90)
+    carpeta.mkdir(parents=True, exist_ok=True)
+
+    el_fechas = sopa.select_one('[data-region="activity-dates"], .activity-dates')
+    el_intro = (
+        sopa.select_one("#intro")
+        or sopa.select_one(".activity-description")
+        or sopa.select_one("#region-main .generalbox")
+    )
+    partes = [f"# {titulo}\n"]
+    if el_fechas:
+        partes.append("\n**Fechas:**\n" + el_fechas.get_text("\n", strip=True) + "\n")
+    partes.append(f"\n**Origen:** {url_tarea}\n")
+    if el_intro:
+        partes.append("\n## Instrucciones\n\n" + _html_a_markdown(el_intro) + "\n")
+    (carpeta / "instrucciones.md").write_text("\n".join(partes), encoding="utf-8")
+
+    if el_intro:
+        for a in el_intro.select("a[href]"):
+            href_crudo = a["href"].strip()
+            if not href_crudo or href_crudo.startswith("#") or href_crudo.lower().startswith(("mailto:", "javascript:", "tel:")):
+                continue
+            href = urljoin(url_tarea, href_crudo)
+            if "/pluginfile.php/" in href:
+                continue
+            guardar_enlace_en_md(carpeta, a.get_text(" ", strip=True) or href, href)
+
+    urls_archivos: list[tuple[str, str]] = []
+    vistas: set[str] = set()
+    alcance = sopa.select_one("#region-main") or sopa
+    for a in alcance.select('a[href*="/pluginfile.php/"]'):
+        furl = urljoin(url_tarea, a["href"])
+        if furl not in vistas:
+            vistas.add(furl)
+            urls_archivos.append((furl, a.get_text(" ", strip=True) or "adjunto"))
+    if el_intro:
+        for idx_img, img in enumerate(el_intro.select('img[src*="/pluginfile.php/"]'), start=1):
+            iurl = urljoin(url_tarea, img["src"])
+            if iurl not in vistas:
+                vistas.add(iurl)
+                urls_archivos.append((iurl, img.get("alt") or f"imagen_{idx_img}"))
+
+    for furl, flabel in urls_archivos:
+        try:
+            descargar_archivo(sesion, furl, carpeta / limpiar_nombre(flabel, 100))
+        except Exception:
+            pass
+
+    return carpeta
+
+
+def _guardar_carpeta_actividad(
+    sesion: requests.Session,
+    url_pagina: str,
+    titulo_respaldo: str,
+    dir_destino: Path,
+    nombre_md: str,
+    encabezado_seccion: str,
+) -> tuple[Path, BeautifulSoup]:
+    """Auxiliar compartido para guardar un taller o entrega como carpeta con Markdown, enlaces y archivos."""
+    r = sesion.get(url_pagina, allow_redirects=True, timeout=25)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("La sesión expiró al leer la actividad.")
+
+    sopa = BeautifulSoup(r.text, "html.parser")
+    # Usa siempre el nombre de la opción elegida (en talleres Moodle el primer h2 suele ser 'Cerrado')
+    h1 = sopa.select_one("#region-main h1, #region-main h2")
+    titulo = titulo_respaldo.strip() or (h1.get_text(" ", strip=True) if h1 else "Actividad")
+    carpeta = dir_destino / limpiar_nombre(titulo, 90)
+    carpeta.mkdir(parents=True, exist_ok=True)
+
+    el_fechas = sopa.select_one('[data-region="activity-dates"], .activity-dates')
+    el_intro = (
+        sopa.select_one("#intro")
+        or sopa.select_one(".activity-description")
+        or sopa.select_one(".submission-full .content")
+        or sopa.select_one("#region-main .generalbox")
+    )
+    partes = [f"# {titulo}\n"]
+    if el_fechas:
+        partes.append("\n**Fechas:**\n" + el_fechas.get_text("\n", strip=True) + "\n")
+    partes.append(f"\n**Origen:** {url_pagina}\n")
+    if el_intro:
+        partes.append(f"\n## {encabezado_seccion}\n\n" + _html_a_markdown(el_intro) + "\n")
+    (carpeta / nombre_md).write_text("\n".join(partes), encoding="utf-8")
+
+    if el_intro:
+        for a in el_intro.select("a[href]"):
+            href_crudo = a["href"].strip()
+            if not href_crudo or href_crudo.startswith("#") or href_crudo.lower().startswith(("mailto:", "javascript:", "tel:")):
+                continue
+            href = urljoin(url_pagina, href_crudo)
+            if "/pluginfile.php/" in href:
+                continue
+            guardar_enlace_en_md(carpeta, a.get_text(" ", strip=True) or href, href)
+
+    urls_archivos: list[tuple[str, str]] = []
+    vistas: set[str] = set()
+    alcance = sopa.select_one("#region-main") or sopa
+    for a in alcance.select('a[href*="/pluginfile.php/"]'):
+        furl = urljoin(url_pagina, a["href"])
+        if furl not in vistas:
+            vistas.add(furl)
+            urls_archivos.append((furl, a.get_text(" ", strip=True) or "adjunto"))
+    if el_intro:
+        for idx_img, img in enumerate(el_intro.select('img[src*="/pluginfile.php/"]'), start=1):
+            iurl = urljoin(url_pagina, img["src"])
+            if iurl not in vistas:
+                vistas.add(iurl)
+                urls_archivos.append((iurl, img.get("alt") or f"imagen_{idx_img}"))
+
+    for furl, flabel in urls_archivos:
+        try:
+            descargar_archivo(sesion, furl, carpeta / limpiar_nombre(flabel, 100))
+        except Exception:
+            pass
+
+    return carpeta, sopa
+
+
+def guardar_entrega(sesion: requests.Session, url_entrega: str, etiqueta: str, dir_destino: Path) -> Path:
+    """Guarda una entrega en su propia carpeta con entrega.md, links.md y archivos adjuntos."""
+    titulo_crudo = re.sub(r"^\[ENTREGA\]\s*", "", etiqueta, flags=re.I).strip() or "Entrega"
+    carpeta, _ = _guardar_carpeta_actividad(sesion, url_entrega, titulo_crudo, dir_destino, "entrega.md", "Contenido")
+    return carpeta
+
+
+def guardar_taller(sesion: requests.Session, url_taller: str, etiqueta: str, dir_destino: Path) -> Path:
+    """Guarda un taller en una carpeta con instrucciones.md, adjuntos y sus entregas enlazadas."""
+    titulo_crudo = re.sub(r"^\[TALLER\]\s*", "", etiqueta, flags=re.I).strip() or "Taller"
+    carpeta, sopa = _guardar_carpeta_actividad(sesion, url_taller, titulo_crudo, dir_destino, "instrucciones.md", "Instrucciones")
+
+    alcance = sopa.select_one("#region-main") or sopa
+    entregas_vistas: set[str] = set()
+    enlaces_entregas: list[tuple[str, str]] = []
+    for a in alcance.select('a[href*="/mod/workshop/submission.php"]'):
+        surl = urlunparse(urlparse(urljoin(url_taller, a["href"]))._replace(fragment=""))
+        if surl not in entregas_vistas:
+            entregas_vistas.add(surl)
+            enlaces_entregas.append((surl, a.get_text(" ", strip=True) or f"Entrega_{len(entregas_vistas)}"))
+
+    if enlaces_entregas:
+        dir_entregas = carpeta / "entregas"
+        for surl, slabel in enlaces_entregas:
+            try:
+                guardar_entrega(sesion, surl, slabel, dir_entregas)
+            except Exception:
+                pass
+    return carpeta
+
+
+def guardar_foro_md(sesion: requests.Session, url_foro: str, etiqueta: str, dir_destino: Path) -> Path:
+    """Guarda un foro de Moodle y sus hilos de discusión en un único archivo Markdown (.md)."""
+    r = sesion.get(url_foro, allow_redirects=True, timeout=25)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("La sesión expiró al leer el foro.")
+
+    sopa = BeautifulSoup(r.text, "html.parser")
+    titulo_crudo = re.sub(r"^\[FORO\]\s*", "", etiqueta, flags=re.I).strip() or "Foro"
+    h1 = sopa.select_one("#region-main h1, #region-main h2")
+    titulo = titulo_crudo or (h1.get_text(" ", strip=True) if h1 else "Foro")
+
+    lineas_md = [f"# {titulo}", "", f"**Origen:** {url_foro}", ""]
+    el_intro = sopa.select_one("#intro, .activity-description")
+    if el_intro:
+        intro_md = _html_a_markdown(el_intro)
+        if intro_md:
+            lineas_md.extend(["## Descripción", "", intro_md, ""])
+
+    alcance = sopa.select_one("#region-main") or sopa
+    disc_vistas: set[str] = set()
+    discusiones: list[tuple[str, str]] = []
+    for a in alcance.select('a[href*="/mod/forum/discuss.php"]'):
+        durl = urlunparse(urlparse(urljoin(url_foro, a["href"]))._replace(fragment=""))
+        qs = parse_qs(urlparse(durl).query)
+        id_disc = qs.get("d", [""])[0]
+        if not id_disc or "parent" in qs or id_disc in disc_vistas:
+            continue
+        dtitulo = a.get_text(" ", strip=True)
+        if not dtitulo:
+            continue
+        disc_vistas.add(id_disc)
+        discusiones.append((durl, dtitulo))
+
+    if discusiones:
+        nombre_carpeta_adj = f"{limpiar_nombre(titulo, 85)}_adjuntos"
+        dir_adj = dir_destino / nombre_carpeta_adj
+        adj_descargados: dict[str, str] = {}
+
+        def _descargar_adjunto_foro(furl: str, etiqueta_respaldo: str) -> str:
+            with _CANDADO_DISCO:
+                if furl in adj_descargados:
+                    return adj_descargados[furl]
+            try:
+                guardado = descargar_archivo(sesion, furl, dir_adj / limpiar_nombre(etiqueta_respaldo, 100))
+                enlace_rel = f"{quote(nombre_carpeta_adj)}/{quote(guardado.name)}"
+                with _CANDADO_DISCO:
+                    adj_descargados[furl] = enlace_rel
+                return enlace_rel
+            except Exception:
+                return furl
+
+        def _leer_discusion(par: tuple[str, str]) -> list[str]:
+            durl, dtitulo = par
+            salida = [f"## {dtitulo}", "", f"**Hilo:** {durl}", ""]
+            try:
+                dr = sesion.get(durl, allow_redirects=True, timeout=25)
+                if dr.status_code >= 400 or "/login/" in dr.url:
+                    return salida
+                dsopa = BeautifulSoup(dr.text, "html.parser")
+                # Moodle 4 anida div.forumpost dentro de article.forum-post-container; tomamos solo una capa
+                mensajes = (
+                    dsopa.select("article.forum-post-container")
+                    or dsopa.select("div.forumpost")
+                    or [dsopa.select_one("#region-main") or dsopa]
+                )
+                claves_vistas: set[str] = set()
+                for msg in mensajes:
+                    id_msg = msg.get("data-post-id") or msg.get("id") or ""
+                    if id_msg and id_msg in claves_vistas:
+                        continue
+                    el_asunto = msg.select_one(".subject, h3.h6, [data-region-content='forum-post-core-subject']")
+                    el_autor = msg.select_one(".author a, .author, [data-region='header'] address a")
+                    el_fecha = msg.select_one("time[datetime], time")
+                    el_cuerpo = msg.select_one(".post-content-container, .posting, .content .fullpost")
+                    if not id_msg:
+                        firma = (
+                            f"{el_asunto.get_text(' ', strip=True) if el_asunto else ''}|"
+                            f"{el_fecha.get_text(' ', strip=True) if el_fecha else ''}|"
+                            f"{el_cuerpo.get_text(' ', strip=True)[:80] if el_cuerpo else ''}"
+                        )
+                        if firma in claves_vistas:
+                            continue
+                        claves_vistas.add(firma)
+                    else:
+                        claves_vistas.add(id_msg)
+                    if el_asunto and el_asunto.get_text(strip=True):
+                        salida.append(f"### {el_asunto.get_text(' ', strip=True)}")
+                    meta = []
+                    if el_autor and el_autor.get_text(strip=True):
+                        meta.append(el_autor.get_text(" ", strip=True))
+                    if el_fecha and el_fecha.get_text(strip=True):
+                        meta.append(el_fecha.get_text(" ", strip=True))
+                    if meta:
+                        salida.append(f"*{' — '.join(meta)}*\n")
+                    entradas_adj: list[tuple[str, str, str, str]] = []
+                    adj_vistos_msg: set[str] = set()
+                    for fa in msg.select('a[href*="/pluginfile.php/"]'):
+                        raw_href = fa["href"]
+                        furl = urljoin(durl, raw_href)
+                        if furl in adj_vistos_msg:
+                            continue
+                        adj_vistos_msg.add(furl)
+                        ftxt = fa.get_text(" ", strip=True) or "adjunto"
+                        local_o_remoto = _descargar_adjunto_foro(furl, ftxt)
+                        entradas_adj.append((raw_href, furl, ftxt, local_o_remoto))
+                    if el_cuerpo:
+                        cuerpo_md = _html_a_markdown(el_cuerpo)
+                        for raw_h, full_h, _, local_h in entradas_adj:
+                            if full_h != local_h and raw_h != full_h:
+                                cuerpo_md = cuerpo_md.replace(raw_h, local_h)
+                            if full_h != local_h:
+                                cuerpo_md = cuerpo_md.replace(full_h, local_h)
+                        salida.append(cuerpo_md + "\n")
+                    for _, _, ftxt, local_o_remoto in entradas_adj:
+                        salida.append(f"- Adjunto: [{ftxt}]({local_o_remoto})")
+                    salida.append("")
+            except Exception as e:
+                salida.append(f"> No se pudo leer el hilo: {e}\n")
+            return salida
+
+        for bloque in ejecutar_en_paralelo(_leer_discusion, discusiones):
+            lineas_md.extend(bloque)
+    else:
+        lineas_md.append("*No se encontraron discusiones en este foro.*")
+
+    dir_destino.mkdir(parents=True, exist_ok=True)
+    ruta_md = dir_destino / f"{limpiar_nombre(titulo, 100)}.md"
+    ruta_md.write_text("\n".join(lineas_md).rstrip() + "\n", encoding="utf-8")
+    return ruta_md
+
+
 def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destino: Path) -> Path:
     r = sesion.get(url_pagina, allow_redirects=True, timeout=30)
     r.raise_for_status()

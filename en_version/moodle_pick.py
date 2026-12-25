@@ -984,6 +984,325 @@ def save_link_to_md(dest_dir: Path, name: str, link: str) -> Path:
     return md_path
 
 
+def _html_to_markdown(el) -> str:
+    if el is None:
+        return ""
+    text = str(el)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</p>|</div>|</li>|</tr>", "\n", text, flags=re.I)
+    text = re.sub(r"<li[^>]*>", "- ", text, flags=re.I)
+    text = re.sub(
+        r"<h[1-6][^>]*>(.*?)</h[1-6]>",
+        lambda m: f"\n## {re.sub(r'<[^>]+>', '', m.group(1)).strip()}\n",
+        text,
+        flags=re.I | re.S,
+    )
+    text = re.sub(
+        r"<a[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
+        lambda m: f"[{re.sub(r'<[^>]+>', '', m.group(2)).strip() or m.group(1)}]({m.group(1)})",
+        text,
+        flags=re.I | re.S,
+    )
+    text = re.sub(r"<[^>]+>", "", text)
+    lines = [ln.strip() for ln in html_lib.unescape(text).splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def save_assignment(session: requests.Session, assign_url: str, label: str, dest_dir: Path) -> Path:
+    """Save an assignment into its own subfolder with instructions.md, links.md, attachments, and images."""
+    r = session.get(assign_url, allow_redirects=True, timeout=25)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("Session expired while reading assignment.")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    raw_title = re.sub(r"^\[ASSIGN\]\s*", "", label, flags=re.I).strip() or "Assignment"
+    h1 = soup.select_one("#region-main h1, #region-main h2")
+    title = raw_title or (h1.get_text(" ", strip=True) if h1 else "Assignment")
+    folder = dest_dir / clean_name(title, 90)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    dates_el = soup.select_one('[data-region="activity-dates"], .activity-dates')
+    intro_el = (
+        soup.select_one("#intro")
+        or soup.select_one(".activity-description")
+        or soup.select_one("#region-main .generalbox")
+    )
+    md_parts = [f"# {title}\n"]
+    if dates_el:
+        md_parts.append("\n**Dates:**\n" + dates_el.get_text("\n", strip=True) + "\n")
+    md_parts.append(f"\n**Source:** {assign_url}\n")
+    if intro_el:
+        md_parts.append("\n## Instructions\n\n" + _html_to_markdown(intro_el) + "\n")
+    (folder / "instructions.md").write_text("\n".join(md_parts), encoding="utf-8")
+
+    if intro_el:
+        for a in intro_el.select("a[href]"):
+            raw_href = a["href"].strip()
+            if not raw_href or raw_href.startswith("#") or raw_href.lower().startswith(("mailto:", "javascript:", "tel:")):
+                continue
+            href = urljoin(assign_url, raw_href)
+            if "/pluginfile.php/" in href:
+                continue
+            save_link_to_md(folder, a.get_text(" ", strip=True) or href, href)
+
+    file_urls: list[tuple[str, str]] = []
+    seen_furls: set[str] = set()
+    scope = soup.select_one("#region-main") or soup
+    for a in scope.select('a[href*="/pluginfile.php/"]'):
+        furl = urljoin(assign_url, a["href"])
+        if furl not in seen_furls:
+            seen_furls.add(furl)
+            file_urls.append((furl, a.get_text(" ", strip=True) or "attachment"))
+    if intro_el:
+        for idx_img, img in enumerate(intro_el.select('img[src*="/pluginfile.php/"]'), start=1):
+            iurl = urljoin(assign_url, img["src"])
+            if iurl not in seen_furls:
+                seen_furls.add(iurl)
+                file_urls.append((iurl, img.get("alt") or f"image_{idx_img}"))
+
+    for furl, flabel in file_urls:
+        try:
+            download_file(session, furl, folder / clean_name(flabel, 100))
+        except Exception:
+            pass
+
+    return folder
+
+
+def _save_activity_folder(
+    session: requests.Session,
+    page_url: str,
+    title_fallback: str,
+    dest_dir: Path,
+    md_filename: str,
+    section_heading: str,
+) -> tuple[Path, BeautifulSoup]:
+    """Shared helper to save a Moodle activity page (workshop/submission) as a folder with Markdown, links, and files."""
+    r = session.get(page_url, allow_redirects=True, timeout=25)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("Session expired while reading activity.")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    # Always name the folder after the selected option (Moodle workshops put 'Cerrado'/'Closed' in the first h2)
+    h1 = soup.select_one("#region-main h1, #region-main h2")
+    title = title_fallback.strip() or (h1.get_text(" ", strip=True) if h1 else "Activity")
+    folder = dest_dir / clean_name(title, 90)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    dates_el = soup.select_one('[data-region="activity-dates"], .activity-dates')
+    intro_el = (
+        soup.select_one("#intro")
+        or soup.select_one(".activity-description")
+        or soup.select_one(".submission-full .content")
+        or soup.select_one("#region-main .generalbox")
+    )
+    md_parts = [f"# {title}\n"]
+    if dates_el:
+        md_parts.append("\n**Dates:**\n" + dates_el.get_text("\n", strip=True) + "\n")
+    md_parts.append(f"\n**Source:** {page_url}\n")
+    if intro_el:
+        md_parts.append(f"\n## {section_heading}\n\n" + _html_to_markdown(intro_el) + "\n")
+    (folder / md_filename).write_text("\n".join(md_parts), encoding="utf-8")
+
+    if intro_el:
+        for a in intro_el.select("a[href]"):
+            raw_href = a["href"].strip()
+            if not raw_href or raw_href.startswith("#") or raw_href.lower().startswith(("mailto:", "javascript:", "tel:")):
+                continue
+            href = urljoin(page_url, raw_href)
+            if "/pluginfile.php/" in href:
+                continue
+            save_link_to_md(folder, a.get_text(" ", strip=True) or href, href)
+
+    file_urls: list[tuple[str, str]] = []
+    seen_furls: set[str] = set()
+    scope = soup.select_one("#region-main") or soup
+    for a in scope.select('a[href*="/pluginfile.php/"]'):
+        furl = urljoin(page_url, a["href"])
+        if furl not in seen_furls:
+            seen_furls.add(furl)
+            file_urls.append((furl, a.get_text(" ", strip=True) or "attachment"))
+    if intro_el:
+        for idx_img, img in enumerate(intro_el.select('img[src*="/pluginfile.php/"]'), start=1):
+            iurl = urljoin(page_url, img["src"])
+            if iurl not in seen_furls:
+                seen_furls.add(iurl)
+                file_urls.append((iurl, img.get("alt") or f"image_{idx_img}"))
+
+    for furl, flabel in file_urls:
+        try:
+            download_file(session, furl, folder / clean_name(flabel, 100))
+        except Exception:
+            pass
+
+    return folder, soup
+
+
+def save_submission(session: requests.Session, sub_url: str, label: str, dest_dir: Path) -> Path:
+    """Save a workshop/activity submission into its own folder with submission.md, links.md, and files."""
+    raw_title = re.sub(r"^\[SUBMISSION\]\s*", "", label, flags=re.I).strip() or "Submission"
+    folder, _ = _save_activity_folder(session, sub_url, raw_title, dest_dir, "submission.md", "Content")
+    return folder
+
+
+def save_workshop(session: requests.Session, ws_url: str, label: str, dest_dir: Path) -> Path:
+    """Save a workshop into a folder with instructions.md, attachments, and any linked submissions."""
+    raw_title = re.sub(r"^\[WORKSHOP\]\s*", "", label, flags=re.I).strip() or "Workshop"
+    folder, soup = _save_activity_folder(session, ws_url, raw_title, dest_dir, "instructions.md", "Instructions")
+
+    scope = soup.select_one("#region-main") or soup
+    seen_subs: set[str] = set()
+    sub_links: list[tuple[str, str]] = []
+    for a in scope.select('a[href*="/mod/workshop/submission.php"]'):
+        surl = urlunparse(urlparse(urljoin(ws_url, a["href"]))._replace(fragment=""))
+        if surl not in seen_subs:
+            seen_subs.add(surl)
+            sub_links.append((surl, a.get_text(" ", strip=True) or f"Submission_{len(seen_subs)}"))
+
+    if sub_links:
+        subs_dir = folder / "submissions"
+        for surl, slabel in sub_links:
+            try:
+                save_submission(session, surl, slabel, subs_dir)
+            except Exception:
+                pass
+    return folder
+
+
+def save_forum_md(session: requests.Session, forum_url: str, label: str, dest_dir: Path) -> Path:
+    """Save a Moodle forum and its discussion threads into a single Markdown (.md) file."""
+    r = session.get(forum_url, allow_redirects=True, timeout=25)
+    r.raise_for_status()
+    if "/login/" in r.url:
+        raise RuntimeError("Session expired while reading forum.")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    raw_title = re.sub(r"^\[FORUM\]\s*", "", label, flags=re.I).strip() or "Forum"
+    h1 = soup.select_one("#region-main h1, #region-main h2")
+    title = raw_title or (h1.get_text(" ", strip=True) if h1 else "Forum")
+
+    md_lines = [f"# {title}", "", f"**Source:** {forum_url}", ""]
+    intro_el = soup.select_one("#intro, .activity-description")
+    if intro_el:
+        intro_md = _html_to_markdown(intro_el)
+        if intro_md:
+            md_lines.extend(["## Description", "", intro_md, ""])
+
+    scope = soup.select_one("#region-main") or soup
+    seen_disc_ids: set[str] = set()
+    discussions: list[tuple[str, str]] = []
+    for a in scope.select('a[href*="/mod/forum/discuss.php"]'):
+        durl = urlunparse(urlparse(urljoin(forum_url, a["href"]))._replace(fragment=""))
+        qs = parse_qs(urlparse(durl).query)
+        disc_id = qs.get("d", [""])[0]
+        if not disc_id or "parent" in qs or disc_id in seen_disc_ids:
+            continue
+        dtitle = a.get_text(" ", strip=True)
+        if not dtitle:
+            continue
+        seen_disc_ids.add(disc_id)
+        discussions.append((durl, dtitle))
+
+    if discussions:
+        att_folder_name = f"{clean_name(title, 85)}_attachments"
+        att_dir = dest_dir / att_folder_name
+        downloaded_atts: dict[str, str] = {}
+
+        def _download_forum_attachment(furl: str, fallback_label: str) -> str:
+            with _DISK_LOCK:
+                if furl in downloaded_atts:
+                    return downloaded_atts[furl]
+            try:
+                saved = download_file(session, furl, att_dir / clean_name(fallback_label, 100))
+                rel_link = f"{quote(att_folder_name)}/{quote(saved.name)}"
+                with _DISK_LOCK:
+                    downloaded_atts[furl] = rel_link
+                return rel_link
+            except Exception:
+                return furl
+
+        def _fetch_discussion(pair: tuple[str, str]) -> list[str]:
+            durl, dtitle = pair
+            out = [f"## {dtitle}", "", f"**Thread:** {durl}", ""]
+            try:
+                dr = session.get(durl, allow_redirects=True, timeout=25)
+                if dr.status_code >= 400 or "/login/" in dr.url:
+                    return out
+                dsoup = BeautifulSoup(dr.text, "html.parser")
+                # Moodle 4 nests div.forumpost inside article.forum-post-container; select only one layer
+                posts = (
+                    dsoup.select("article.forum-post-container")
+                    or dsoup.select("div.forumpost")
+                    or [dsoup.select_one("#region-main") or dsoup]
+                )
+                seen_post_keys: set[str] = set()
+                for post in posts:
+                    post_id = post.get("data-post-id") or post.get("id") or ""
+                    if post_id and post_id in seen_post_keys:
+                        continue
+                    subj_el = post.select_one(".subject, h3.h6, [data-region-content='forum-post-core-subject']")
+                    author_el = post.select_one(".author a, .author, [data-region='header'] address a")
+                    time_el = post.select_one("time[datetime], time")
+                    body_el = post.select_one(".post-content-container, .posting, .content .fullpost")
+                    if not post_id:
+                        fallback_sig = (
+                            f"{subj_el.get_text(' ', strip=True) if subj_el else ''}|"
+                            f"{time_el.get_text(' ', strip=True) if time_el else ''}|"
+                            f"{body_el.get_text(' ', strip=True)[:80] if body_el else ''}"
+                        )
+                        if fallback_sig in seen_post_keys:
+                            continue
+                        seen_post_keys.add(fallback_sig)
+                    else:
+                        seen_post_keys.add(post_id)
+                    if subj_el and subj_el.get_text(strip=True):
+                        out.append(f"### {subj_el.get_text(' ', strip=True)}")
+                    meta = []
+                    if author_el and author_el.get_text(strip=True):
+                        meta.append(author_el.get_text(" ", strip=True))
+                    if time_el and time_el.get_text(strip=True):
+                        meta.append(time_el.get_text(" ", strip=True))
+                    if meta:
+                        out.append(f"*{' — '.join(meta)}*\n")
+                    att_entries: list[tuple[str, str, str, str]] = []
+                    seen_post_atts: set[str] = set()
+                    for fa in post.select('a[href*="/pluginfile.php/"]'):
+                        raw_href = fa["href"]
+                        furl = urljoin(durl, raw_href)
+                        if furl in seen_post_atts:
+                            continue
+                        seen_post_atts.add(furl)
+                        ftxt = fa.get_text(" ", strip=True) or "attachment"
+                        local_or_remote = _download_forum_attachment(furl, ftxt)
+                        att_entries.append((raw_href, furl, ftxt, local_or_remote))
+                    if body_el:
+                        body_md = _html_to_markdown(body_el)
+                        for raw_h, full_h, _, local_h in att_entries:
+                            if full_h != local_h and raw_h != full_h:
+                                body_md = body_md.replace(raw_h, local_h)
+                            if full_h != local_h:
+                                body_md = body_md.replace(full_h, local_h)
+                        out.append(body_md + "\n")
+                    for _, _, ftxt, local_or_remote in att_entries:
+                        out.append(f"- Attachment: [{ftxt}]({local_or_remote})")
+                    out.append("")
+            except Exception as e:
+                out.append(f"> Could not fetch thread: {e}\n")
+            return out
+
+        for block in run_parallel(_fetch_discussion, discussions):
+            md_lines.extend(block)
+    else:
+        md_lines.append("*No discussions found in this forum.*")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    md_path = dest_dir / f"{clean_name(title, 100)}.md"
+    md_path.write_text("\n".join(md_lines).rstrip() + "\n", encoding="utf-8")
+    return md_path
+
+
 def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) -> Path:
     r = session.get(page_url, allow_redirects=True, timeout=30)
     r.raise_for_status()
