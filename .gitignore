@@ -1,0 +1,15 @@
+# Local Moodle credentials and configuration
+moodle_config.json
+moodle_config_es.json
+**/moodle_config*.json
+.env
+
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# OS metadata
+.DS_Store
+Thumbs.db
