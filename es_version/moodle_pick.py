@@ -962,6 +962,28 @@ def obtener_archivos_curso(
     ]
 
 
+def resolver_enlace_externo(sesion: requests.Session, url_mod: str) -> str:
+    r = sesion.get(agregar_parametro_url(url_mod, "redirect", "1"), allow_redirects=True, timeout=20)
+    if "/mod/url/view.php" not in r.url and "/login/" not in r.url:
+        return r.url
+    sopa = BeautifulSoup(r.text, "html.parser")
+    a = sopa.select_one(".urlworkaround a[href]") or sopa.select_one("#region-main a[href^='http']")
+    return a["href"] if a and a.get("href") else url_mod
+
+
+def guardar_enlace_en_md(dir_destino: Path, nombre: str, enlace: str) -> Path:
+    etiqueta = re.sub(r"^\[ENLACE\]\s*", "", str(nombre or ""), flags=re.I).strip() or "enlace"
+    entrada = f"{etiqueta}:{enlace}"
+    with _CANDADO_DISCO:
+        dir_destino.mkdir(parents=True, exist_ok=True)
+        ruta_md = dir_destino / "links.md"
+        existentes = ruta_md.read_text(encoding="utf-8").splitlines() if ruta_md.exists() else []
+        if entrada not in existentes:
+            with open(ruta_md, "a", encoding="utf-8") as f:
+                f.write(entrada + "\n")
+    return ruta_md
+
+
 def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destino: Path) -> Path:
     r = sesion.get(url_pagina, allow_redirects=True, timeout=30)
     r.raise_for_status()

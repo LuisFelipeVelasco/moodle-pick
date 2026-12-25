@@ -962,6 +962,28 @@ def fetch_course_files(
     ]
 
 
+def resolve_external_link(session: requests.Session, mod_url: str) -> str:
+    r = session.get(add_query_param(mod_url, "redirect", "1"), allow_redirects=True, timeout=20)
+    if "/mod/url/view.php" not in r.url and "/login/" not in r.url:
+        return r.url
+    soup = BeautifulSoup(r.text, "html.parser")
+    a = soup.select_one(".urlworkaround a[href]") or soup.select_one("#region-main a[href^='http']")
+    return a["href"] if a and a.get("href") else mod_url
+
+
+def save_link_to_md(dest_dir: Path, name: str, link: str) -> Path:
+    clean_label = re.sub(r"^\[LINK\]\s*", "", str(name or ""), flags=re.I).strip() or "link"
+    entry = f"{clean_label}:{link}"
+    with _DISK_LOCK:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        md_path = dest_dir / "links.md"
+        existing = md_path.read_text(encoding="utf-8").splitlines() if md_path.exists() else []
+        if entry not in existing:
+            with open(md_path, "a", encoding="utf-8") as f:
+                f.write(entry + "\n")
+    return md_path
+
+
 def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) -> Path:
     r = session.get(page_url, allow_redirects=True, timeout=30)
     r.raise_for_status()
