@@ -748,6 +748,11 @@ def extract_embedded_pluginfile_url(html_text: str, base_url: str) -> str | None
     return urljoin(base_url, m_rel.group(1)) if m_rel else None
 
 
+def _has_real_ext(name: str) -> bool:
+    """Return True only when name ends with a realistic file extension (e.g. .pdf, .py), not a decimal like '1.2 Title'."""
+    return bool(re.search(r"\.[A-Za-z0-9]{1,10}$", name))
+
+
 def resolve_name_from_response(resp: requests.Response, fallback_name: str) -> str:
     fallback = clean_name(fix_mojibake(fallback_name), 120)
     filename = None
@@ -764,16 +769,16 @@ def resolve_name_from_response(resp: requests.Response, fallback_name: str) -> s
         if raw_std:
             filename = clean_name(raw_std, 120)
 
-    if not filename or not Path(filename).suffix:
+    if not filename or not _has_real_ext(filename):
         path_name = unquote(Path(urlparse(resp.url).path).name, encoding="utf-8", errors="replace")
         is_pluginfile = "/pluginfile.php/" in resp.url and path_name.lower() != "pluginfile.php"
-        if path_name and "." in path_name and (is_pluginfile or not path_name.lower().endswith(".php")):
+        if path_name and _has_real_ext(path_name) and (is_pluginfile or not path_name.lower().endswith(".php")):
             filename = clean_name(fix_mojibake(path_name), 120)
 
     if not filename:
         filename = fallback
 
-    if not Path(filename).suffix:
+    if not _has_real_ext(filename):
         ctype = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         ext = MIME_TO_EXT.get(ctype, "")
         if ext:
@@ -891,7 +896,7 @@ def fetch_course_files(
     if prefetched_html is None:
         resp = session.get(course_url, timeout=25)
         if "/login/" in resp.url:
-            raise SystemExit("  ✗ Session expired. Please run the script again.")
+            raise SystemExit(c_red("  ✗ Session expired. Please run the script again."))
         course_html = resp.text
     else:
         course_html = prefetched_html
@@ -1032,7 +1037,7 @@ def _html_to_markdown(el) -> str:
         flags=re.I | re.S,
     )
     text = re.sub(r"<[^>]+>", "", text)
-    lines = [ln.strip() for ln in html_lib.unescape(text).splitlines()]
+    lines = [ln.replace("\xa0", " ").strip() for ln in html_lib.unescape(text).splitlines()]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
@@ -1106,7 +1111,7 @@ def _save_activity_folder(
 
     for furl, flabel in file_urls:
         try:
-            download_file(session, furl, folder / clean_name(flabel, 100))
+            download_file(session, furl, folder / clean_name(flabel, 100), avoid_overwrite=True)
         except Exception:
             pass
 
@@ -1188,7 +1193,12 @@ def save_forum_md(session: requests.Session, forum_url: str, label: str, dest_di
                 if furl in downloaded_atts:
                     return downloaded_atts[furl]
             try:
-                saved = download_file(session, furl, att_dir / clean_name(fallback_label, 100))
+                saved = download_file(
+                    session,
+                    furl,
+                    att_dir / clean_name(fallback_label, 100),
+                    avoid_overwrite=True,
+                )
                 rel_link = f"{quote(att_folder_name)}/{quote(saved.name)}"
                 with _DISK_LOCK:
                     downloaded_atts[furl] = rel_link
@@ -1239,7 +1249,7 @@ def save_forum_md(session: requests.Session, forum_url: str, label: str, dest_di
                         meta.append(time_el.get_text(" ", strip=True))
                     if meta:
                         out.append(f"*{' — '.join(meta)}*\n")
-                    att_entries: list[tuple[str, str, str, str]] = []
+                    att_entries: list[tuple[str, str, str, str, bool]] = []
                     seen_post_atts: set[str] = set()
                     for fa in post.select('a[href*="/pluginfile.php/"]'):
                         raw_href = fa["href"]
@@ -1249,17 +1259,29 @@ def save_forum_md(session: requests.Session, forum_url: str, label: str, dest_di
                         seen_post_atts.add(furl)
                         ftxt = fa.get_text(" ", strip=True) or "attachment"
                         local_or_remote = _download_forum_attachment(furl, ftxt)
-                        att_entries.append((raw_href, furl, ftxt, local_or_remote))
+                        att_entries.append((raw_href, furl, ftxt, local_or_remote, False))
                     if body_el:
+                        for idx_img, img in enumerate(body_el.select('img[src*="/pluginfile.php/"]'), start=1):
+                            raw_src = img["src"]
+                            iurl = urljoin(durl, raw_src)
+                            if iurl in seen_post_atts:
+                                continue
+                            seen_post_atts.add(iurl)
+                            alt_txt = (img.get("alt") or "").strip() or f"image_{idx_img}"
+                            local_or_remote = _download_forum_attachment(iurl, alt_txt)
+                            att_entries.append((raw_src, iurl, alt_txt, local_or_remote, True))
                         body_md = _html_to_markdown(body_el)
-                        for raw_h, full_h, _, local_h in att_entries:
+                        for raw_h, full_h, _, local_h, _ in att_entries:
                             if full_h != local_h and raw_h != full_h:
                                 body_md = body_md.replace(raw_h, local_h)
                             if full_h != local_h:
                                 body_md = body_md.replace(full_h, local_h)
                         out.append(body_md + "\n")
-                    for _, _, ftxt, local_or_remote in att_entries:
-                        out.append(f"- Attachment: [{ftxt}]({local_or_remote})")
+                    for _, _, ftxt, local_or_remote, is_img in att_entries:
+                        if is_img:
+                            out.append(f"![{ftxt}]({local_or_remote})")
+                        else:
+                            out.append(f"- Attachment: [{ftxt}]({local_or_remote})")
                     out.append("")
             except Exception as e:
                 out.append(f"> Could not fetch thread: {e}\n")
@@ -1289,13 +1311,13 @@ def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) 
         or soup.select_one("[role='main']")
         or soup.body
     )
-    if dest.suffix.lower() != ".html":
-        dest = dest.with_suffix(".html")
+    if not dest.name.lower().endswith(".html"):
+        dest = dest.with_name(dest.name + ".html")
     title = html_lib.escape(dest.stem)
     inner_html = str(content) if content else r.text
     doc = (
         "<!DOCTYPE html>\n"
-        f'<html lang="es"><head><meta charset="utf-8"><title>{title}</title>'
+        f'<html lang="en"><head><meta charset="utf-8"><title>{title}</title>'
         "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;"
         "margin:2rem auto;padding:0 1rem;line-height:1.6;color:#222}"
         "img{max-width:100%;height:auto}table{border-collapse:collapse;width:100%}"
@@ -1307,7 +1329,26 @@ def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) 
     return dest
 
 
-def download_file(session: requests.Session, fileurl: str, dest: Path) -> Path:
+def _reserve_unique_path(dest: Path) -> Path:
+    """Return a non-colliding sibling path (e.g. notes_2.pdf) when a distinct attachment shares a name."""
+    if not dest.exists():
+        return dest
+    stem = dest.stem if _has_real_ext(dest.name) else dest.name
+    suffix = dest.suffix if _has_real_ext(dest.name) else ""
+    counter = 2
+    while True:
+        candidate = dest.with_name(f"{stem}_{counter}{suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def download_file(
+    session: requests.Session,
+    fileurl: str,
+    dest: Path,
+    avoid_overwrite: bool = False,
+) -> Path:
     """
     Stream a file to disk, creating its parent folder only after confirming valid content
     so backing out or hitting an error never leaves empty folders behind.
@@ -1331,14 +1372,14 @@ def download_file(session: requests.Session, fileurl: str, dest: Path) -> Path:
                 raise RuntimeError("Returned an HTML page instead of a file.")
 
             resolved = resolve_name_from_response(r, dest.name)
-            if Path(resolved).suffix:
+            if _has_real_ext(resolved):
                 dest = dest.with_name(resolved)
 
             chunks = r.iter_content(chunk_size=8192)
             first_chunk = next(chunks, b"")
 
             # Fallback magic-byte sniffing if headers and URL had no extension
-            if not dest.suffix and first_chunk:
+            if not _has_real_ext(dest.name) and first_chunk:
                 for sig, ext in (
                     (b"%PDF", ".pdf"),
                     (b"\x89PNG", ".png"),
@@ -1353,16 +1394,26 @@ def download_file(session: requests.Session, fileurl: str, dest: Path) -> Path:
                     (b"SQLite format 3\x00", ".sqlite"),
                 ):
                     if first_chunk.startswith(sig):
-                        dest = dest.with_suffix(ext)
+                        dest = dest.with_name(dest.name + ext)
                         break
 
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest, "wb") as f:
-                if first_chunk:
-                    f.write(first_chunk)
-                for chunk in chunks:
-                    if chunk:
-                        f.write(chunk)
+            with _DISK_LOCK:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if avoid_overwrite:
+                    dest = _reserve_unique_path(dest)
+                # Touch the chosen path while holding the lock so parallel threads cannot claim it
+                dest.open("wb").close()
+
+            try:
+                with open(dest, "wb") as f:
+                    if first_chunk:
+                        f.write(first_chunk)
+                    for chunk in chunks:
+                        if chunk:
+                            f.write(chunk)
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
             return dest
 
     raise RuntimeError("Could not resolve a downloadable file URL.")
@@ -1729,9 +1780,13 @@ def select_course_tab(
 
     def fetch_html(url: str) -> str:
         if url not in page_cache:
-            r = session.get(url, timeout=25)
+            try:
+                r = session.get(url, timeout=25)
+            except requests.RequestException as e:
+                print(c_red(f"  ✗ Connection error loading section: {e}"))
+                return ""
             if "/login/" in r.url:
-                raise SystemExit("  ✗ Session expired. Please run the script again.")
+                raise SystemExit(c_red("  ✗ Session expired. Please run the script again."))
             page_cache[url] = r.text
         return page_cache[url]
 
@@ -2349,6 +2404,8 @@ def main() -> None:
                             if cli_mode:
                                 if tab_stack is None:
                                     go_back_to_courses = True
+                                elif len(tab_stack) > 1:
+                                    tab_stack.pop()
                                 break
                             continue
 
@@ -2361,6 +2418,8 @@ def main() -> None:
                             if cli_mode:
                                 if tab_stack is None:
                                     go_back_to_courses = True
+                                elif len(tab_stack) > 1:
+                                    tab_stack.pop()
                                 break
                             continue
 

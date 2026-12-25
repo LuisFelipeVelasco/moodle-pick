@@ -748,6 +748,11 @@ def extraer_url_pluginfile_incrustada(texto_html: str, url_base: str) -> str | N
     return urljoin(url_base, m_rel.group(1)) if m_rel else None
 
 
+def _tiene_extension_real(nombre: str) -> bool:
+    """Devuelve True solo si el nombre termina en una extensión real (p. ej. .pdf, .py) y no en un número como '1.2 Tema'."""
+    return bool(re.search(r"\.[A-Za-z0-9]{1,10}$", nombre))
+
+
 def resolver_nombre_desde_respuesta(resp: requests.Response, nombre_respaldo: str) -> str:
     respaldo = limpiar_nombre(corregir_codificacion(nombre_respaldo), 120)
     nombre_archivo = None
@@ -764,16 +769,16 @@ def resolver_nombre_desde_respuesta(resp: requests.Response, nombre_respaldo: st
         if crudo_std:
             nombre_archivo = limpiar_nombre(crudo_std, 120)
 
-    if not nombre_archivo or not Path(nombre_archivo).suffix:
+    if not nombre_archivo or not _tiene_extension_real(nombre_archivo):
         nombre_ruta = unquote(Path(urlparse(resp.url).path).name, encoding="utf-8", errors="replace")
         es_pluginfile = "/pluginfile.php/" in resp.url and nombre_ruta.lower() != "pluginfile.php"
-        if nombre_ruta and "." in nombre_ruta and (es_pluginfile or not nombre_ruta.lower().endswith(".php")):
+        if nombre_ruta and _tiene_extension_real(nombre_ruta) and (es_pluginfile or not nombre_ruta.lower().endswith(".php")):
             nombre_archivo = limpiar_nombre(corregir_codificacion(nombre_ruta), 120)
 
     if not nombre_archivo:
         nombre_archivo = respaldo
 
-    if not Path(nombre_archivo).suffix:
+    if not _tiene_extension_real(nombre_archivo):
         tipo = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         ext = MIME_A_EXTENSION.get(tipo, "")
         if ext:
@@ -891,7 +896,7 @@ def obtener_archivos_curso(
     if html_precargado is None:
         resp = sesion.get(url_curso, timeout=25)
         if "/login/" in resp.url:
-            raise SystemExit("  ✗ La sesión expiró. Vuelve a ejecutar el programa.")
+            raise SystemExit(c_rojo("  ✗ La sesión expiró. Vuelve a ejecutar el programa."))
         html_curso = resp.text
     else:
         html_curso = html_precargado
@@ -1032,7 +1037,7 @@ def _html_a_markdown(el) -> str:
         flags=re.I | re.S,
     )
     texto = re.sub(r"<[^>]+>", "", texto)
-    lineas = [ln.strip() for ln in html_lib.unescape(texto).splitlines()]
+    lineas = [ln.replace("\xa0", " ").strip() for ln in html_lib.unescape(texto).splitlines()]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lineas)).strip()
 
 
@@ -1106,7 +1111,7 @@ def _guardar_carpeta_actividad(
 
     for furl, flabel in urls_archivos:
         try:
-            descargar_archivo(sesion, furl, carpeta / limpiar_nombre(flabel, 100))
+            descargar_archivo(sesion, furl, carpeta / limpiar_nombre(flabel, 100), evitar_sobrescribir=True)
         except Exception:
             pass
 
@@ -1188,7 +1193,12 @@ def guardar_foro_md(sesion: requests.Session, url_foro: str, etiqueta: str, dir_
                 if furl in adj_descargados:
                     return adj_descargados[furl]
             try:
-                guardado = descargar_archivo(sesion, furl, dir_adj / limpiar_nombre(etiqueta_respaldo, 100))
+                guardado = descargar_archivo(
+                    sesion,
+                    furl,
+                    dir_adj / limpiar_nombre(etiqueta_respaldo, 100),
+                    evitar_sobrescribir=True,
+                )
                 enlace_rel = f"{quote(nombre_carpeta_adj)}/{quote(guardado.name)}"
                 with _CANDADO_DISCO:
                     adj_descargados[furl] = enlace_rel
@@ -1239,7 +1249,7 @@ def guardar_foro_md(sesion: requests.Session, url_foro: str, etiqueta: str, dir_
                         meta.append(el_fecha.get_text(" ", strip=True))
                     if meta:
                         salida.append(f"*{' — '.join(meta)}*\n")
-                    entradas_adj: list[tuple[str, str, str, str]] = []
+                    entradas_adj: list[tuple[str, str, str, str, bool]] = []
                     adj_vistos_msg: set[str] = set()
                     for fa in msg.select('a[href*="/pluginfile.php/"]'):
                         raw_href = fa["href"]
@@ -1249,17 +1259,29 @@ def guardar_foro_md(sesion: requests.Session, url_foro: str, etiqueta: str, dir_
                         adj_vistos_msg.add(furl)
                         ftxt = fa.get_text(" ", strip=True) or "adjunto"
                         local_o_remoto = _descargar_adjunto_foro(furl, ftxt)
-                        entradas_adj.append((raw_href, furl, ftxt, local_o_remoto))
+                        entradas_adj.append((raw_href, furl, ftxt, local_o_remoto, False))
                     if el_cuerpo:
+                        for idx_img, img in enumerate(el_cuerpo.select('img[src*="/pluginfile.php/"]'), start=1):
+                            raw_src = img["src"]
+                            iurl = urljoin(durl, raw_src)
+                            if iurl in adj_vistos_msg:
+                                continue
+                            adj_vistos_msg.add(iurl)
+                            alt_txt = (img.get("alt") or "").strip() or f"imagen_{idx_img}"
+                            local_o_remoto = _descargar_adjunto_foro(iurl, alt_txt)
+                            entradas_adj.append((raw_src, iurl, alt_txt, local_o_remoto, True))
                         cuerpo_md = _html_a_markdown(el_cuerpo)
-                        for raw_h, full_h, _, local_h in entradas_adj:
+                        for raw_h, full_h, _, local_h, _ in entradas_adj:
                             if full_h != local_h and raw_h != full_h:
                                 cuerpo_md = cuerpo_md.replace(raw_h, local_h)
                             if full_h != local_h:
                                 cuerpo_md = cuerpo_md.replace(full_h, local_h)
                         salida.append(cuerpo_md + "\n")
-                    for _, _, ftxt, local_o_remoto in entradas_adj:
-                        salida.append(f"- Adjunto: [{ftxt}]({local_o_remoto})")
+                    for _, _, ftxt, local_o_remoto, es_img in entradas_adj:
+                        if es_img:
+                            salida.append(f"![{ftxt}]({local_o_remoto})")
+                        else:
+                            salida.append(f"- Adjunto: [{ftxt}]({local_o_remoto})")
                     salida.append("")
             except Exception as e:
                 salida.append(f"> No se pudo leer el hilo: {e}\n")
@@ -1289,8 +1311,8 @@ def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destin
         or sopa.select_one("[role='main']")
         or sopa.body
     )
-    if destino.suffix.lower() != ".html":
-        destino = destino.with_suffix(".html")
+    if not destino.name.lower().endswith(".html"):
+        destino = destino.with_name(destino.name + ".html")
     titulo = html_lib.escape(destino.stem)
     html_interno = str(contenido) if contenido else r.text
     doc = (
@@ -1307,7 +1329,26 @@ def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destin
     return destino
 
 
-def descargar_archivo(sesion: requests.Session, url_archivo: str, destino: Path) -> Path:
+def _reservar_ruta_unica(destino: Path) -> Path:
+    """Devuelve una ruta sin colisiones (p. ej. notas_2.pdf) cuando dos adjuntos distintos comparten nombre."""
+    if not destino.exists():
+        return destino
+    base = destino.stem if _tiene_extension_real(destino.name) else destino.name
+    sufijo = destino.suffix if _tiene_extension_real(destino.name) else ""
+    contador = 2
+    while True:
+        candidato = destino.with_name(f"{base}_{contador}{sufijo}")
+        if not candidato.exists():
+            return candidato
+        contador += 1
+
+
+def descargar_archivo(
+    sesion: requests.Session,
+    url_archivo: str,
+    destino: Path,
+    evitar_sobrescribir: bool = False,
+) -> Path:
     """
     Descarga un archivo por bloques y crea su carpeta padre únicamente tras confirmar contenido
     válido, evitando dejar carpetas vacías si ocurre un error o el usuario retrocede.
@@ -1331,14 +1372,14 @@ def descargar_archivo(sesion: requests.Session, url_archivo: str, destino: Path)
                 raise RuntimeError("La URL devolvió una página HTML en lugar de un archivo.")
 
             resuelto = resolver_nombre_desde_respuesta(r, destino.name)
-            if Path(resuelto).suffix:
+            if _tiene_extension_real(resuelto):
                 destino = destino.with_name(resuelto)
 
             bloques = r.iter_content(chunk_size=8192)
             primer_bloque = next(bloques, b"")
 
             # Detección por firma binaria si ni las cabeceras ni la URL traían extensión
-            if not destino.suffix and primer_bloque:
+            if not _tiene_extension_real(destino.name) and primer_bloque:
                 for firma, ext in (
                     (b"%PDF", ".pdf"),
                     (b"\x89PNG", ".png"),
@@ -1353,16 +1394,26 @@ def descargar_archivo(sesion: requests.Session, url_archivo: str, destino: Path)
                     (b"SQLite format 3\x00", ".sqlite"),
                 ):
                     if primer_bloque.startswith(firma):
-                        destino = destino.with_suffix(ext)
+                        destino = destino.with_name(destino.name + ext)
                         break
 
-            destino.parent.mkdir(parents=True, exist_ok=True)
-            with open(destino, "wb") as f:
-                if primer_bloque:
-                    f.write(primer_bloque)
-                for bloque in bloques:
-                    if bloque:
-                        f.write(bloque)
+            with _CANDADO_DISCO:
+                destino.parent.mkdir(parents=True, exist_ok=True)
+                if evitar_sobrescribir:
+                    destino = _reservar_ruta_unica(destino)
+                # Reserva el archivo bajo candado para que otros hilos no tomen el mismo nombre
+                destino.open("wb").close()
+
+            try:
+                with open(destino, "wb") as f:
+                    if primer_bloque:
+                        f.write(primer_bloque)
+                    for bloque in bloques:
+                        if bloque:
+                            f.write(bloque)
+            except BaseException:
+                destino.unlink(missing_ok=True)
+                raise
             return destino
 
     raise RuntimeError("No se pudo resolver una URL descargable.")
@@ -1729,9 +1780,13 @@ def seleccionar_pestana_curso(
 
     def obtener_html(url: str) -> str:
         if url not in cache_paginas:
-            r = sesion.get(url, timeout=25)
+            try:
+                r = sesion.get(url, timeout=25)
+            except requests.RequestException as e:
+                print(c_rojo(f"  ✗ Error de conexión al cargar la sección: {e}"))
+                return ""
             if "/login/" in r.url:
-                raise SystemExit("  ✗ La sesión expiró. Vuelve a ejecutar el programa.")
+                raise SystemExit(c_rojo("  ✗ La sesión expiró. Vuelve a ejecutar el programa."))
             cache_paginas[url] = r.text
         return cache_paginas[url]
 
@@ -2349,6 +2404,8 @@ def principal() -> None:
                             if modo_cli:
                                 if pila_tabs is None:
                                     volver_a_cursos = True
+                                elif len(pila_tabs) > 1:
+                                    pila_tabs.pop()
                                 break
                             continue
 
@@ -2361,6 +2418,8 @@ def principal() -> None:
                             if modo_cli:
                                 if pila_tabs is None:
                                     volver_a_cursos = True
+                                elif len(pila_tabs) > 1:
+                                    pila_tabs.pop()
                                 break
                             continue
 
