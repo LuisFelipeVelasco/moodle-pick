@@ -179,3 +179,41 @@ class GoToCourses(Exception):
     pass
 
 
+# ── Terminal UI helpers ───────────────────────────────────────────────────────
+
+def print_header(title: str) -> None:
+    print(f"\n┌─ {title}")
+    print("│")
+
+
+def print_footer(*options: str) -> None:
+    # Close the box first, then print global/navigation options once outside the box
+    print("└─────────────────────────────────────────")
+    bar = " | ".join(opt for opt in options if opt)
+    if bar:
+        print(f"  {bar}")
+
+
+def ask_input(
+    prompt: str, allow_back: bool = False, allow_courses: bool = True
+) -> str | object:
+    val = input(prompt).strip()
+    low = val.lower()
+    if low == "exit":
+        print("\n  Goodbye!")
+        raise SystemExit(0)
+    if allow_courses and low == "courses":
+        raise GoToCourses()
+    if allow_back and low == "back":
+        return BACK
+    return val
+
+
+def ask_password(prompt: str) -> str:
+    val = getpass.getpass(prompt)
+    if val.strip().lower() == "exit":
+        print("\n  Goodbye!")
+        raise SystemExit(0)
+    return val
+
+

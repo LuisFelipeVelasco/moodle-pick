@@ -179,3 +179,41 @@ class IrACursos(Exception):
     pass
 
 
+# ── Utilidades de interfaz en consola ─────────────────────────────────────────
+
+def imprimir_encabezado(titulo: str) -> None:
+    print(f"\n┌─ {titulo}")
+    print("│")
+
+
+def imprimir_pie(*opciones: str) -> None:
+    # Cierra la caja y muestra las opciones repetidas una sola vez fuera de ella
+    print("└─────────────────────────────────────────")
+    barra = " | ".join(op for op in opciones if op)
+    if barra:
+        print(f"  {barra}")
+
+
+def pedir_entrada(
+    mensaje: str, permitir_atras: bool = False, permitir_cursos: bool = True
+) -> str | object:
+    valor = input(mensaje).strip()
+    minusc = valor.lower()
+    if minusc == "salir":
+        print("\n  ¡Hasta luego!")
+        raise SystemExit(0)
+    if permitir_cursos and minusc == "cursos":
+        raise IrACursos()
+    if permitir_atras and minusc in ("atras", "atrás"):
+        return ATRAS
+    return valor
+
+
+def pedir_contrasena(mensaje: str) -> str:
+    valor = getpass.getpass(mensaje)
+    if valor.strip().lower() == "salir":
+        print("\n  ¡Hasta luego!")
+        raise SystemExit(0)
+    return valor
+
+
