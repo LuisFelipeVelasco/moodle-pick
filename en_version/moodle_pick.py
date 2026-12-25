@@ -2091,3 +2091,325 @@ def post_download_menu(dest_dir: Path) -> object:
         print("  ! Enter 1.")
 
 
+# ── Main download workflow ────────────────────────────────────────────────────
+
+def _auto_select_last(files: list[dict], mode: str, count: int) -> list[dict]:
+    ordered = sorted(
+        files,
+        key=lambda x: (
+            fmt_date(x.get("file_dt"), with_time=False),
+            x.get("section_order", 0),
+            x.get("item_order", 0),
+        ),
+    )
+    if mode == "f":
+        return ordered[-count:]
+
+    seen_secs: list[tuple[int, str]] = []
+    for it in ordered:
+        sk = (it.get("section_order", 0), it["section"])
+        if sk not in seen_secs:
+            seen_secs.append(sk)
+    keep_secs = set(seen_secs[-count:])
+    return [it for it in ordered if (it.get("section_order", 0), it["section"]) in keep_secs]
+
+
+def _path_claim_key(path: Path) -> str:
+    # Windows (NTFS) and macOS (default APFS) are case-insensitive, while PosixPath on macOS is
+    # case-sensitive in Python — casefold on both so two threads never write to the same inode.
+    s = unicodedata.normalize("NFC", str(path))
+    if sys.platform.startswith("win") or sys.platform == "darwin":
+        return s.casefold()
+    return s
+
+
+def _download_selected_items(
+    session: requests.Session,
+    indexed: list[dict],
+    picks: list[int],
+    dest_dir: Path,
+) -> tuple[int, int, int]:
+    claimed_paths: set[str] = set()
+
+    def _process_one(n: int) -> tuple[str, str]:
+        item = indexed[n - 1]
+        kind = item.get("kind", "file")
+        orig_url = item["fileurl"]
+        fname = item["filename"]
+
+        if kind == "link":
+            try:
+                real_url = resolve_external_link(session, orig_url)
+                md_path = save_link_to_md(dest_dir, fname, real_url)
+                return "ok", f"[LINK] {fname} → {md_path.name}"
+            except Exception as e:
+                return "fail", f"[LINK] {fname}: {e}"
+
+        if kind == "assignment":
+            try:
+                folder = save_assignment(session, orig_url, fname, dest_dir)
+                return "ok", f"[ASSIGN] {folder.name}/"
+            except Exception as e:
+                return "fail", f"[ASSIGN] {fname}: {e}"
+
+        if kind == "forum":
+            try:
+                md_path = save_forum_md(session, orig_url, fname, dest_dir)
+                return "ok", f"[FORUM] {md_path.name}"
+            except Exception as e:
+                return "fail", f"[FORUM] {fname}: {e}"
+
+        if kind == "workshop":
+            try:
+                folder = save_workshop(session, orig_url, fname, dest_dir)
+                return "ok", f"[WORKSHOP] {folder.name}/"
+            except Exception as e:
+                return "fail", f"[WORKSHOP] {fname}: {e}"
+
+        if kind == "submission":
+            try:
+                folder = save_submission(session, orig_url, fname, dest_dir)
+                return "ok", f"[SUBMISSION] {folder.name}/"
+            except Exception as e:
+                return "fail", f"[SUBMISSION] {fname}: {e}"
+
+        dl_url = orig_url
+        if not item.get("resolved", True):
+            fname, fdt, dl_url, is_real = resolve_resource_metadata(session, orig_url, fname)
+            if not is_real:
+                return "skip", f"{item['filename']} (not a downloadable file)"
+            item["filename"] = fname
+            if fdt:
+                item["file_dt"] = fdt
+            item["fileurl"] = dl_url
+            item["resolved"] = True
+
+        target = dest_dir / fname
+        claim_key = _path_claim_key(target)
+        with _DISK_LOCK:
+            if target.exists() or claim_key in claimed_paths:
+                return "skip", f"{fname} (already exists)"
+            claimed_paths.add(claim_key)
+
+        try:
+            saved_path = download_file(session, dl_url, target)
+            size_kb = saved_path.stat().st_size / 1024.0
+            return "ok", f"{saved_path.name} ({size_kb:.1f} KB)"
+        except Exception as e:
+            with _DISK_LOCK:
+                claimed_paths.discard(claim_key)
+            return "fail", f"{fname}: {e}"
+
+    ok_count = skip_count = fail_count = 0
+    for status, msg in run_parallel(_process_one, picks):
+        if status == "ok":
+            print(f"  ✓ OK    {msg}")
+            ok_count += 1
+        elif status == "skip":
+            print(f"  - SKIP  {msg}")
+            skip_count += 1
+        else:
+            print(f"  ✗ FAIL  {msg}")
+            fail_count += 1
+    return ok_count, skip_count, fail_count
+
+
+def main() -> None:
+    cfg = load_config(CONFIG_PATH)
+    if has_config_flag(sys.argv[1:]):
+        run_config_menu(cfg)
+        return
+
+    cli_mode, cli_count = parse_cli_args(sys.argv[1:])
+    session: requests.Session | None = None
+    courses_html: str | None = None
+    courses: list[dict] = []
+    extra_courses: list[dict] | None = None
+    tab_page_cache: dict[str, str] = {}
+    tab_visible_cache: dict[tuple[str, int], list[dict]] = {}
+    page_files_cache: dict[str, list[dict]] = {}
+
+    try:
+        session, sesskey, courses_html = make_session(cfg)
+        if cli_mode:
+            unit = "file(s)" if cli_mode == "f" else "section(s)"
+            print(f"  → CLI mode active: auto-selecting last {cli_count} {unit}.")
+
+        courses = get_current_semester_courses(session, sesskey, prefetched_html=courses_html)
+        if not courses:
+            print("  ✗ No courses found.")
+            return
+
+        showing_more = False
+        while True:
+            display_list = extra_courses if (showing_more and extra_courses) else courses
+            selected = select_course(display_list, showing_more=showing_more)
+            if selected == "more":
+                if extra_courses is None:
+                    extra_courses = load_extra_courses(courses, session, sesskey, courses_html)
+                if not extra_courses:
+                    print("  ! No additional courses found.")
+                    continue
+                showing_more = True
+                continue
+            if selected == "courses":
+                showing_more = False
+                continue
+
+            course = selected
+            tab_stack: list[tuple[str, str, int]] | None = None
+            tab_page_cache.clear()
+            tab_visible_cache.clear()
+            page_files_cache.clear()
+
+            try:
+                while True:
+                    tab_res = select_course_tab(
+                        session,
+                        course,
+                        initial_stack=tab_stack,
+                        page_cache=tab_page_cache,
+                        visible_cache=tab_visible_cache,
+                    )
+                    if tab_res is BACK:
+                        break
+                    target_url, tab_stack = tab_res
+
+                    if target_url not in page_files_cache:
+                        print(f"\n  ↻ Scanning '{course['fullname']}'...")
+                        page_files_cache[target_url] = fetch_course_files(
+                            session,
+                            target_url,
+                            prefetched_html=tab_page_cache.get(target_url),
+                        )
+                    else:
+                        print("\n  ✓ Using cached list.")
+
+                    all_files = page_files_cache[target_url]
+                    if not all_files:
+                        print("  ! No downloadable files found on this page.")
+                        if tab_stack is None:
+                            break
+                        if len(tab_stack) > 1:
+                            tab_stack.pop()
+                        continue
+
+                    preview_files: list[dict] | None = None
+                    go_back_to_courses = False
+
+                    while True:
+                        in_preview = preview_files is not None
+                        shown_files = preview_files if in_preview else all_files
+
+                        if cli_mode and not in_preview:
+                            indexed = _auto_select_last(shown_files, cli_mode, cli_count)
+                            picks = list(range(1, len(indexed) + 1))
+                            print_header(f"Auto-selected {len(indexed)} item(s)")
+                            for i, it in enumerate(indexed, start=1):
+                                print(f"│  {i:>2}. {it['filename']}  ({it['section']})")
+                            print_footer()
+                        else:
+                            indexed, section_map = display_files_grouped(shown_files)
+                            sel = prompt_file_selection(
+                                len(indexed),
+                                section_map,
+                                in_preview=in_preview,
+                                allow_back=in_preview,
+                                allow_cd_up=(tab_stack is not None),
+                            )
+
+                            if sel is CD_UP:
+                                if tab_stack and len(tab_stack) > 1:
+                                    tab_stack.pop()
+                                break
+
+                            if sel is BACK:
+                                if in_preview:
+                                    preview_files = None
+                                    continue
+                                if tab_stack is None:
+                                    go_back_to_courses = True
+                                elif len(tab_stack) > 1:
+                                    tab_stack.pop()
+                                break
+
+                            if isinstance(sel, tuple) and sel[0] == "ext":
+                                ext_picks = sel[1]
+                                print(f"\n  ↻ Resolving extensions for {len(ext_picks)} item(s)...")
+                                to_resolve = [
+                                    indexed[n - 1]
+                                    for n in ext_picks
+                                    if not indexed[n - 1].get("resolved", False)
+                                ]
+                                if to_resolve:
+                                    def _resolve_one(it: dict):
+                                        return (it, *resolve_resource_metadata(session, it["fileurl"], it["filename"]))
+
+                                    for it, fn, dt, url, ok in run_parallel(_resolve_one, to_resolve):
+                                        if not ok:
+                                            print(f"  - SKIP  {it['filename']} (not a downloadable file)")
+                                            it["_invalid"] = True
+                                            continue
+                                        it["filename"] = fn
+                                        if dt:
+                                            it["file_dt"] = dt
+                                        it["fileurl"] = url
+                                        it["resolved"] = True
+
+                                resolved_subset = [
+                                    indexed[n - 1]
+                                    for n in ext_picks
+                                    if not indexed[n - 1].get("_invalid", False)
+                                ]
+                                if not resolved_subset:
+                                    print("  ! None of the selected items are downloadable files.")
+                                    continue
+                                preview_files = resolved_subset
+                                continue
+
+                            picks = sel
+
+                        raw_course_root = cfg.get("courses", {}).get(course["fullname"])
+                        nav_start = validate_folder_path(raw_course_root) or WORK_DIR
+                        dest_dir = select_destination_dir(nav_start)
+                        if dest_dir is BACK:
+                            if cli_mode:
+                                if tab_stack is None:
+                                    go_back_to_courses = True
+                                break
+                            continue
+
+                        print(f"\n  ↻ Processing {len(picks)} item(s) → '{dest_dir}'\n")
+                        ok_c, skip_c, fail_c = _download_selected_items(session, indexed, picks, dest_dir)
+                        print(f"\n  Summary: {ok_c} downloaded, {skip_c} skipped, {fail_c} failed.")
+
+                        if post_download_menu(dest_dir) is BACK:
+                            preview_files = None
+                            if cli_mode:
+                                if tab_stack is None:
+                                    go_back_to_courses = True
+                                break
+                            continue
+
+                    if go_back_to_courses:
+                        break
+            except GoToCourses:
+                continue
+    except (KeyboardInterrupt, EOFError):
+        print("\n\n  Interrupted. Goodbye!")
+    finally:
+        # Wipe all in-memory caches and session cookies whenever the program exits
+        tab_page_cache.clear()
+        tab_visible_cache.clear()
+        page_files_cache.clear()
+        courses.clear()
+        if extra_courses is not None:
+            extra_courses.clear()
+        courses_html = None
+        if session is not None:
+            session.cookies.clear()
+            session.close()
+
+
+if __name__ == "__main__":
+    main()

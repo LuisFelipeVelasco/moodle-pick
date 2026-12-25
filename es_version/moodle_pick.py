@@ -2091,3 +2091,325 @@ def menu_siguiente_paso(dir_destino: Path) -> object:
         print("  ! Escribe 1.")
 
 
+# ── Flujo principal de descarga ───────────────────────────────────────────────
+
+def _autoseleccionar_ultimos(archivos: list[dict], modo: str, cantidad: int) -> list[dict]:
+    ordenados = sorted(
+        archivos,
+        key=lambda x: (
+            formatear_fecha(x.get("fecha"), con_hora=False),
+            x.get("orden_seccion", 0),
+            x.get("orden_item", 0),
+        ),
+    )
+    if modo == "f":
+        return ordenados[-cantidad:]
+
+    secs_vistas: list[tuple[int, str]] = []
+    for it in ordenados:
+        sk = (it.get("orden_seccion", 0), it["seccion"])
+        if sk not in secs_vistas:
+            secs_vistas.append(sk)
+    mantener = set(secs_vistas[-cantidad:])
+    return [it for it in ordenados if (it.get("orden_seccion", 0), it["seccion"]) in mantener]
+
+
+def _clave_reserva_ruta(ruta: Path) -> str:
+    # Windows (NTFS) y macOS (APFS por defecto) ignoran mayúsculas/minúsculas, pero PosixPath en
+    # macOS sí las distingue en Python; normalizamos para que dos hilos no pisen el mismo archivo.
+    texto = unicodedata.normalize("NFC", str(ruta))
+    if sys.platform.startswith("win") or sys.platform == "darwin":
+        return texto.casefold()
+    return texto
+
+
+def _descargar_elementos_elegidos(
+    sesion: requests.Session,
+    indexados: list[dict],
+    elegidos: list[int],
+    dir_destino: Path,
+) -> tuple[int, int, int]:
+    rutas_reservadas: set[str] = set()
+
+    def _procesar_uno(n: int) -> tuple[str, str]:
+        item = indexados[n - 1]
+        tipo = item.get("tipo", "archivo")
+        url_orig = item["url"]
+        nombre = item["nombre"]
+
+        if tipo == "enlace":
+            try:
+                url_real = resolver_enlace_externo(sesion, url_orig)
+                ruta_md = guardar_enlace_en_md(dir_destino, nombre, url_real)
+                return "ok", f"[ENLACE] {nombre} → {ruta_md.name}"
+            except Exception as e:
+                return "fail", f"[ENLACE] {nombre}: {e}"
+
+        if tipo == "tarea":
+            try:
+                carpeta = guardar_tarea(sesion, url_orig, nombre, dir_destino)
+                return "ok", f"[TAREA] {carpeta.name}/"
+            except Exception as e:
+                return "fail", f"[TAREA] {nombre}: {e}"
+
+        if tipo == "foro":
+            try:
+                ruta_md = guardar_foro_md(sesion, url_orig, nombre, dir_destino)
+                return "ok", f"[FORO] {ruta_md.name}"
+            except Exception as e:
+                return "fail", f"[FORO] {nombre}: {e}"
+
+        if tipo == "taller":
+            try:
+                carpeta = guardar_taller(sesion, url_orig, nombre, dir_destino)
+                return "ok", f"[TALLER] {carpeta.name}/"
+            except Exception as e:
+                return "fail", f"[TALLER] {nombre}: {e}"
+
+        if tipo == "entrega":
+            try:
+                carpeta = guardar_entrega(sesion, url_orig, nombre, dir_destino)
+                return "ok", f"[ENTREGA] {carpeta.name}/"
+            except Exception as e:
+                return "fail", f"[ENTREGA] {nombre}: {e}"
+
+        url_descarga = url_orig
+        if not item.get("resuelto", True):
+            nombre, fecha, url_descarga, es_real = resolver_metadatos_recurso(sesion, url_orig, nombre)
+            if not es_real:
+                return "skip", f"{item['nombre']} (no es un archivo descargable)"
+            item["nombre"] = nombre
+            if fecha:
+                item["fecha"] = fecha
+            item["url"] = url_descarga
+            item["resuelto"] = True
+
+        objetivo = dir_destino / nombre
+        clave_ruta = _clave_reserva_ruta(objetivo)
+        with _CANDADO_DISCO:
+            if objetivo.exists() or clave_ruta in rutas_reservadas:
+                return "skip", f"{nombre} (ya existe)"
+            rutas_reservadas.add(clave_ruta)
+
+        try:
+            guardado = descargar_archivo(sesion, url_descarga, objetivo)
+            kb = guardado.stat().st_size / 1024.0
+            return "ok", f"{guardado.name} ({kb:.1f} KB)"
+        except Exception as e:
+            with _CANDADO_DISCO:
+                rutas_reservadas.discard(clave_ruta)
+            return "fail", f"{nombre}: {e}"
+
+    ok = omitidos = fallos = 0
+    for estado, msg in ejecutar_en_paralelo(_procesar_uno, elegidos):
+        if estado == "ok":
+            print(f"  ✓ OK      {msg}")
+            ok += 1
+        elif estado == "skip":
+            print(f"  - OMITIDO {msg}")
+            omitidos += 1
+        else:
+            print(f"  ✗ FALLO   {msg}")
+            fallos += 1
+    return ok, omitidos, fallos
+
+
+def principal() -> None:
+    config = cargar_configuracion(RUTA_CONFIG)
+    if tiene_bandera_config(sys.argv[1:]):
+        menu_configuracion(config)
+        return
+
+    modo_cli, cant_cli = analizar_argumentos_cli(sys.argv[1:])
+    sesion: requests.Session | None = None
+    html_cursos: str | None = None
+    cursos: list[dict] = []
+    cursos_extra: list[dict] | None = None
+    cache_paginas_tabs: dict[str, str] = {}
+    cache_visibles_tabs: dict[tuple[str, int], list[dict]] = {}
+    cache_archivos_pagina: dict[str, list[dict]] = {}
+
+    try:
+        sesion, sesskey, html_cursos = crear_sesion(config)
+        if modo_cli:
+            etiq = "archivo(s)" if modo_cli == "f" else "sección(es)"
+            print(f"  → Modo CLI activo: autoseleccionando últimos {cant_cli} {etiq}.")
+
+        cursos = obtener_cursos_actuales(sesion, sesskey, html_precargado=html_cursos)
+        if not cursos:
+            print("  ✗ No se encontraron cursos.")
+            return
+
+        mostrando_mas = False
+        while True:
+            lista_visible = cursos_extra if (mostrando_mas and cursos_extra) else cursos
+            elegido = seleccionar_curso(lista_visible, mostrando_mas=mostrando_mas)
+            if elegido == "mas":
+                if cursos_extra is None:
+                    cursos_extra = cargar_cursos_extra(cursos, sesion, sesskey, html_cursos)
+                if not cursos_extra:
+                    print("  ! No se encontraron cursos adicionales.")
+                    continue
+                mostrando_mas = True
+                continue
+            if elegido == "cursos":
+                mostrando_mas = False
+                continue
+
+            curso = elegido
+            pila_tabs: list[tuple[str, str, int]] | None = None
+            cache_paginas_tabs.clear()
+            cache_visibles_tabs.clear()
+            cache_archivos_pagina.clear()
+
+            try:
+                while True:
+                    res_tab = seleccionar_pestana_curso(
+                        sesion,
+                        curso,
+                        pila_inicial=pila_tabs,
+                        cache_paginas=cache_paginas_tabs,
+                        cache_visibles=cache_visibles_tabs,
+                    )
+                    if res_tab is ATRAS:
+                        break
+                    url_objetivo, pila_tabs = res_tab
+
+                    if url_objetivo not in cache_archivos_pagina:
+                        print(f"\n  ↻ Escaneando '{curso['nombre']}'...")
+                        cache_archivos_pagina[url_objetivo] = obtener_archivos_curso(
+                            sesion,
+                            url_objetivo,
+                            html_precargado=cache_paginas_tabs.get(url_objetivo),
+                        )
+                    else:
+                        print("\n  ✓ Usando lista en caché.")
+
+                    todos_archivos = cache_archivos_pagina[url_objetivo]
+                    if not todos_archivos:
+                        print("  ! No se encontraron archivos descargables en esta página.")
+                        if pila_tabs is None:
+                            break
+                        if len(pila_tabs) > 1:
+                            pila_tabs.pop()
+                        continue
+
+                    vista_previa: list[dict] | None = None
+                    volver_a_cursos = False
+
+                    while True:
+                        en_vista = vista_previa is not None
+                        mostrados = vista_previa if en_vista else todos_archivos
+
+                        if modo_cli and not en_vista:
+                            indexados = _autoseleccionar_ultimos(mostrados, modo_cli, cant_cli)
+                            elegidos = list(range(1, len(indexados) + 1))
+                            imprimir_encabezado(f"Autoseleccionados {len(indexados)} elemento(s)")
+                            for i, it in enumerate(indexados, start=1):
+                                print(f"│  {i:>2}. {it['nombre']}  ({it['seccion']})")
+                            imprimir_pie()
+                        else:
+                            indexados, mapa_secciones = mostrar_archivos_agrupados(mostrados)
+                            sel = pedir_seleccion_archivos(
+                                len(indexados),
+                                mapa_secciones,
+                                en_vista_previa=en_vista,
+                                permitir_atras=en_vista,
+                                permitir_cd_up=(pila_tabs is not None),
+                            )
+
+                            if sel is SUBIR_TAB:
+                                if pila_tabs and len(pila_tabs) > 1:
+                                    pila_tabs.pop()
+                                break
+
+                            if sel is ATRAS:
+                                if en_vista:
+                                    vista_previa = None
+                                    continue
+                                if pila_tabs is None:
+                                    volver_a_cursos = True
+                                elif len(pila_tabs) > 1:
+                                    pila_tabs.pop()
+                                break
+
+                            if isinstance(sel, tuple) and sel[0] == "ext":
+                                elegidos_ext = sel[1]
+                                print(f"\n  ↻ Resolviendo extensiones de {len(elegidos_ext)} elemento(s)...")
+                                por_resolver = [
+                                    indexados[n - 1]
+                                    for n in elegidos_ext
+                                    if not indexados[n - 1].get("resuelto", False)
+                                ]
+                                if por_resolver:
+                                    def _resolver_uno(it: dict):
+                                        return (it, *resolver_metadatos_recurso(sesion, it["url"], it["nombre"]))
+
+                                    for it, fn, dt, url, ok in ejecutar_en_paralelo(_resolver_uno, por_resolver):
+                                        if not ok:
+                                            print(f"  - OMITIDO {it['nombre']} (no es un archivo descargable)")
+                                            it["_invalido"] = True
+                                            continue
+                                        it["nombre"] = fn
+                                        if dt:
+                                            it["fecha"] = dt
+                                        it["url"] = url
+                                        it["resuelto"] = True
+
+                                subconjunto = [
+                                    indexados[n - 1]
+                                    for n in elegidos_ext
+                                    if not indexados[n - 1].get("_invalido", False)
+                                ]
+                                if not subconjunto:
+                                    print("  ! Ninguno de los elementos elegidos es descargable.")
+                                    continue
+                                vista_previa = subconjunto
+                                continue
+
+                            elegidos = sel
+
+                        raiz_curso_cruda = config.get("cursos", {}).get(curso["nombre"])
+                        inicio_nav = validar_ruta_carpeta(raiz_curso_cruda) or DIR_TRABAJO
+                        dir_destino = seleccionar_carpeta_destino(inicio_nav)
+                        if dir_destino is ATRAS:
+                            if modo_cli:
+                                if pila_tabs is None:
+                                    volver_a_cursos = True
+                                break
+                            continue
+
+                        print(f"\n  ↻ Procesando {len(elegidos)} elemento(s) → '{dir_destino}'\n")
+                        ok_c, omit_c, fall_c = _descargar_elementos_elegidos(sesion, indexados, elegidos, dir_destino)
+                        print(f"\n  Resumen: {ok_c} descargado(s), {omit_c} omitido(s), {fall_c} fallido(s).")
+
+                        if menu_siguiente_paso(dir_destino) is ATRAS:
+                            vista_previa = None
+                            if modo_cli:
+                                if pila_tabs is None:
+                                    volver_a_cursos = True
+                                break
+                            continue
+
+                    if volver_a_cursos:
+                        break
+            except IrACursos:
+                continue
+    except (KeyboardInterrupt, EOFError):
+        print("\n\n  Interrumpido. ¡Hasta luego!")
+    finally:
+        # Limpia toda la caché en memoria y las cookies de sesión al cerrar o detener el programa
+        cache_paginas_tabs.clear()
+        cache_visibles_tabs.clear()
+        cache_archivos_pagina.clear()
+        cursos.clear()
+        if cursos_extra is not None:
+            cursos_extra.clear()
+        html_cursos = None
+        if sesion is not None:
+            sesion.cookies.clear()
+            sesion.close()
+
+
+if __name__ == "__main__":
+    principal()
