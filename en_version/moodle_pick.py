@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""
+moodle-pick — Interactive CLI to browse Moodle courses and selectively download
+files, links, pages, assignments, workshops, submissions, and forums.
+"""
 import getpass
 import html as html_lib
 import json
@@ -169,6 +173,7 @@ CD_UP = object()
 
 class GoToCourses(Exception):
     # Used to jump straight back to the course list from any nested prompt
+    """Signal raised from nested prompts to jump straight back to the course list."""
     pass
 
 
@@ -191,13 +196,6 @@ def _enable_ansi_colors() -> bool:
     return True
 
 
-# Ensure box-drawing and status symbols print cleanly even on legacy Windows codepages
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 
 _USE_COLORS = _enable_ansi_colors()
 _RED = "\033[31m" if _USE_COLORS else ""
@@ -207,24 +205,29 @@ _RESET = "\033[0m" if _USE_COLORS else ""
 
 
 def c_red(text: str) -> str:
+    """Wrap an error or warning message in ANSI red when terminal colors are enabled."""
     return f"{_RED}{text}{_RESET}" if _RED else text
 
 
 def c_green(text: str) -> str:
+    """Wrap a success message in ANSI green when terminal colors are enabled."""
     return f"{_GREEN}{text}{_RESET}" if _GREEN else text
 
 
 def c_opt(text: str) -> str:
+    """Wrap a command hint or option bar in bold white when terminal colors are enabled."""
     return f"{_BOLD_WHITE}{text}{_RESET}" if _BOLD_WHITE else text
 
 
 def print_header(title: str) -> None:
+    """Print the top border and title of a minimalist console panel."""
     print(f"\n┌─ {title}")
     print("│")
 
 
 def print_footer(*options: str) -> None:
     # Close the box first, then print global/navigation options once outside the box in bold white
+    """Close a console panel and print navigation commands once outside the box."""
     print("└─────────────────────────────────────────")
     bar = " | ".join(opt for opt in options if opt)
     if bar:
@@ -234,6 +237,7 @@ def print_footer(*options: str) -> None:
 def ask_input(
     prompt: str, allow_back: bool = False, allow_courses: bool = True
 ) -> str | object:
+    """Read trimmed user input while handling global exit, back, and courses shortcuts."""
     val = input(prompt).strip()
     low = val.lower()
     if low == "exit":
@@ -247,6 +251,7 @@ def ask_input(
 
 
 def ask_password(prompt: str) -> str:
+    """Read a hidden password from the terminal, still allowing the user to type 'exit'."""
     val = getpass.getpass(prompt)
     if val.strip().lower() == "exit":
         print("\n  Goodbye!")
@@ -258,6 +263,7 @@ def ask_password(prompt: str) -> str:
 
 def clean_name(name: str | None, max_len: int = 100) -> str:
     # Normalize macOS NFD decomposed accents to NFC so names match consistently on all OSes
+    """Sanitize a filename so it is safe on Windows, macOS, and Linux filesystems."""
     raw = unicodedata.normalize("NFC", str(name or ""))
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip(" .")
     if not cleaned:
@@ -288,6 +294,7 @@ def clean_name(name: str | None, max_len: int = 100) -> str:
 
 
 def clean_rel_path(raw: str) -> Path:
+    """Split and sanitize a user-typed relative path, rejecting traversal tricks like '..'."""
     parts = [p for p in re.split(r"[\\/]+", str(raw or "").strip()) if p and p not in (".", "..")]
     if not parts:
         return Path(".")
@@ -330,6 +337,7 @@ def validate_folder_path(raw: str | None) -> Path | None:
 
 def fix_mojibake(text: str) -> str:
     # Some servers send UTF-8 filenames in HTTP headers decoded as Latin-1 ('SESIÃ“N' -> 'SESIÓN')
+    """Repair Latin-1/UTF-8 mojibake commonly found in Moodle Content-Disposition headers."""
     try:
         return text.encode("latin-1").decode("utf-8")
     except (UnicodeEncodeError, UnicodeDecodeError):
@@ -337,6 +345,7 @@ def fix_mojibake(text: str) -> str:
 
 
 def parse_http_date(header_val: str | None) -> datetime | None:
+    """Parse an HTTP Last-Modified header into a timezone-naive local datetime."""
     if not header_val:
         return None
     try:
@@ -347,6 +356,7 @@ def parse_http_date(header_val: str | None) -> datetime | None:
 
 
 def fmt_date(dt: datetime | None, with_time: bool = False) -> str:
+    """Format a datetime as YYYY-MM-DD, falling back to today's date when unavailable."""
     if not dt:
         return "No date"
     return dt.strftime("%Y-%m-%d %H:%M" if with_time else "%Y-%m-%d")
@@ -354,6 +364,7 @@ def fmt_date(dt: datetime | None, with_time: bool = False) -> str:
 
 def section_letter(index: int) -> str:
     # 0 -> 'a', 25 -> 'z', 26 -> 'aa', etc.
+    """Convert a zero-based section index into Excel-style letters (a..z, aa..)."""
     chars = []
     n = index
     while True:
@@ -369,6 +380,7 @@ def section_letter(index: int) -> str:
 def parse_threads(value) -> int:
     # Read the thread count from JSON with no upper limit; any invalid value becomes 0 (sequential).
     # Note: bool is a subclass of int in Python, so reject booleans explicitly.
+    """Parse the configured thread count, treating invalid or negative values as 0."""
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, int):
@@ -379,6 +391,7 @@ def parse_threads(value) -> int:
 
 
 def run_parallel(fn, items: list, workers: int | None = None) -> list:
+    """Map a function over items using a thread pool when THREADS > 1, preserving order."""
     count = THREADS if workers is None else parse_threads(workers)
     if count <= 0 or len(items) <= 1:
         return [fn(item) for item in items]
@@ -387,6 +400,7 @@ def run_parallel(fn, items: list, workers: int | None = None) -> list:
 
 
 def default_config() -> dict:
+    """Return the default JSON configuration structure for credentials, defaults, and courses."""
     return {
         "credentials": {"user": None, "password": None},
         "default": {"base_url": None, "download_root": None, "threads": 6},
@@ -395,10 +409,12 @@ def default_config() -> dict:
 
 
 def save_config(path: Path, cfg: dict) -> None:
+    """Persist the JSON configuration file to disk with readable UTF-8 indentation."""
     path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _clean_optional_str(val) -> str | None:
+    """Normalize an optional config string, converting blanks or 'none' into None."""
     if val is None or isinstance(val, (bool, list, dict)):
         return None
     s = unicodedata.normalize("NFC", str(val).strip())
@@ -406,6 +422,7 @@ def _clean_optional_str(val) -> str | None:
 
 
 def load_config(path: Path) -> dict:
+    """Load moodle_config.json (creating it with defaults if missing or corrupted)."""
     cfg = default_config()
     if not path.exists():
         save_config(path, cfg)
@@ -445,6 +462,7 @@ def load_config(path: Path) -> dict:
 
 
 def apply_runtime_config(cfg: dict) -> None:
+    """Apply the configured thread count and default root directory to module globals."""
     global THREADS, WORK_DIR
     dflt = cfg.get("default") if isinstance(cfg, dict) else None
     if not isinstance(dflt, dict):
@@ -458,6 +476,7 @@ def apply_runtime_config(cfg: dict) -> None:
 
 
 def has_config_flag(argv: list[str]) -> bool:
+    """Check whether the CLI was launched with the -config flag."""
     return "-config" in [str(a).strip().lower() for a in argv]
 
 
@@ -491,6 +510,7 @@ def parse_cli_args(argv: list[str]) -> tuple[str | None, int]:
 # ── Moodle authentication & course discovery ─────────────────────────────────
 
 def validate_moodle_url(session: requests.Session, url: str) -> tuple[str | None, str]:
+    """Verify a Moodle base URL (probing /moodle automatically) and extract its login token."""
     clean_url = str(url or "").strip().rstrip("/")
     parsed = urlparse(clean_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -535,6 +555,7 @@ def validate_moodle_url(session: requests.Session, url: str) -> tuple[str | None
 
 
 def make_session(cfg: dict) -> tuple[requests.Session, str, str]:
+    """Create an authenticated requests.Session using saved config values or interactive prompts."""
     global BASE_URL
     apply_runtime_config(cfg)
 
@@ -633,6 +654,7 @@ def make_session(cfg: dict) -> tuple[requests.Session, str, str]:
 
 
 def _parse_course_links(container) -> list[dict]:
+    """Extract unique Moodle course entries (id, name, url) from a DOM container."""
     seen: set[int] = set()
     courses: list[dict] = []
     for a in container.select('a[href*="/course/view.php?id="]'):
@@ -652,6 +674,7 @@ def _parse_course_links(container) -> list[dict]:
 def get_all_courses(
     session: requests.Session, sesskey: str, prefetched_html: str | None = None
 ) -> list[dict]:
+    """Fetch every enrolled course using Moodle's AJAX API with an HTML fallback."""
     if sesskey:
         ajax_url = f"{BASE_URL}/lib/ajax/service.php?sesskey={sesskey}"
         payload = [{
@@ -691,6 +714,7 @@ def get_current_semester_courses(
     session: requests.Session, sesskey: str, prefetched_html: str | None = None
 ) -> list[dict]:
     # Prefer the 'Semestre actual' tab when present (e.g. Univalle); otherwise fall back to all courses
+    """Return courses in the current-semester block, falling back to all courses if absent."""
     html_text = prefetched_html if prefetched_html is not None else session.get(f"{BASE_URL}/my/courses.php", timeout=25).text
     soup = BeautifulSoup(html_text, "html.parser")
 
@@ -719,6 +743,7 @@ def load_extra_courses(
     sesskey: str,
     courses_html: str | None,
 ) -> list[dict]:
+    """Fetch all courses outside the current-semester list for the 'more' view."""
     print("\n  ↻ Loading all other courses...")
     current_ids = {c["id"] for c in courses}
     all_enrolled = get_all_courses(session, sesskey, prefetched_html=courses_html)
@@ -729,6 +754,7 @@ def load_extra_courses(
 # ── Resource discovery & downloading ─────────────────────────────────────────
 
 def add_query_param(url: str, key: str, value: str) -> str:
+    """Append or replace a single query parameter in a URL without breaking existing params."""
     parsed = urlparse(url)
     qs = parse_qs(parsed.query, keep_blank_values=True)
     qs[key] = [value]
@@ -737,6 +763,7 @@ def add_query_param(url: str, key: str, value: str) -> str:
 
 def extract_embedded_pluginfile_url(html_text: str, base_url: str) -> str | None:
     # Moodle often wraps PDFs/Office files inside an HTML page with an <object> or <iframe>
+    """Find a direct /pluginfile.php/ download URL embedded inside an HTML wrapper page."""
     soup = BeautifulSoup(html_text, "html.parser")
     for css, attr in (
         ('object[data*="/pluginfile.php/"]', "data"),
@@ -762,6 +789,7 @@ def _has_real_ext(name: str) -> bool:
 
 
 def resolve_name_from_response(resp: requests.Response, fallback_name: str) -> str:
+    """Determine the best filename from Content-Disposition, final URL path, and MIME type."""
     fallback = clean_name(fix_mojibake(fallback_name), 120)
     filename = None
 
@@ -838,6 +866,7 @@ def resolve_resource_metadata(
 
 
 def extract_date_from_section(sec_el, sec_name: str) -> datetime | None:
+    """Infer a section's date from Spanish or English date patterns in its title or markup."""
     t_el = sec_el.select_one("time[datetime]")
     if t_el and t_el.get("datetime"):
         try:
@@ -881,6 +910,7 @@ def extract_date_from_section(sec_el, sec_name: str) -> datetime | None:
 
 def extract_clean_section_title(sec) -> str:
     # Strip Moodle's accessibility noise ("Seleccionar sección ... Colapsar Expandir ...")
+    """Extract a clean Moodle section title while stripping accessibility toggle text."""
     title_el = sec.select_one(
         ".sectionname a, .sectionname, h3.sectionname, [data-for='section_title'] a, "
         "[data-for='section_title'], h2, h3"
@@ -1004,6 +1034,7 @@ def fetch_course_files(
 
 
 def resolve_external_link(session: requests.Session, mod_url: str) -> str:
+    """Follow a Moodle /mod/url/ activity page to uncover the real destination URL."""
     r = session.get(add_query_param(mod_url, "redirect", "1"), allow_redirects=True, timeout=20)
     if "/mod/url/view.php" not in r.url and "/login/" not in r.url:
         return r.url
@@ -1013,6 +1044,7 @@ def resolve_external_link(session: requests.Session, mod_url: str) -> str:
 
 
 def save_link_to_md(dest_dir: Path, name: str, link: str) -> Path:
+    """Append a unique 'name: url' bullet entry to links.md in a thread-safe way."""
     clean_label = re.sub(r"^\[LINK\]\s*", "", str(name or ""), flags=re.I).strip() or "link"
     entry = f"{clean_label}:{link}"
     with _DISK_LOCK:
@@ -1026,6 +1058,7 @@ def save_link_to_md(dest_dir: Path, name: str, link: str) -> Path:
 
 
 def _html_to_markdown(el) -> str:
+    """Convert Moodle HTML fragments (headings, lists, links, breaks) into clean Markdown."""
     if el is None:
         return ""
     text = str(el)
@@ -1307,6 +1340,7 @@ def save_forum_md(session: requests.Session, forum_url: str, label: str, dest_di
 
 
 def save_moodle_page_html(session: requests.Session, page_url: str, dest: Path) -> Path:
+    """Save a Moodle Page activity (/mod/page/) as a self-contained styled HTML file."""
     r = session.get(page_url, allow_redirects=True, timeout=30)
     r.raise_for_status()
     if "/login/" in r.url:
@@ -1436,6 +1470,7 @@ def select_course(
     allow_back: bool = False,
     header_prefix: str = "Courses",
 ) -> dict | str | object:
+    """Display the course list (current semester or 'more') and return the user's choice."""
     subtitle = "All / Other Semesters" if showing_more else "Current Semester"
     print_header(f"{header_prefix} — {subtitle}")
     for i, c in enumerate(courses, start=1):
@@ -1466,6 +1501,7 @@ def select_course(
 
 
 def display_files_grouped(files: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
+    """Display course items sorted oldest-to-newest, grouped by date and lettered section."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for f in files:
         groups[fmt_date(f.get("file_dt"), with_time=False)].append(f)
@@ -1498,6 +1534,7 @@ def display_files_grouped(files: list[dict]) -> tuple[list[dict], dict[str, list
 def parse_selection(
     raw: str, max_idx: int, section_map: dict[str, list[int]]
 ) -> tuple[list[int], list[str]]:
+    """Parse file numbers, ranges (1-3, 3..), and section letters (a, a-c, b..) into 1-based indices."""
     if max_idx <= 0:
         return [], ["no files available"]
 
@@ -1579,6 +1616,7 @@ def prompt_file_selection(
     allow_back: bool = True,
     allow_cd_up: bool = False,
 ) -> list[int] | tuple[str, list[int]] | object:
+    """Prompt the user to pick items, inspect extensions (e -<sel>), or navigate back/up."""
     ext_opt = "" if in_preview else "e -<sel> = extensions"
     # Keep 'cd ..' for parent tab navigation and reserve 'back' only for exiting extension preview
     back_opt = "back = all files" if (in_preview and allow_back) else ""
@@ -1768,6 +1806,7 @@ def extract_course_tab_rows(html_text: str, course_url: str) -> list[list[dict]]
 
 
 def page_has_downloadables(html_text: str) -> bool:
+    """Check whether a Moodle course/tab HTML page contains any downloadable activity."""
     soup = BeautifulSoup(html_text, "html.parser")
     scope = soup.select_one("#region-main, main, .course-content") or soup
     return bool(scope.select_one(_DOWNLOADABLE_SELECTOR))
@@ -1862,6 +1901,7 @@ def select_course_tab(
 
 
 def open_directory(path: Path) -> None:
+    """Open a local folder in the OS file manager across Windows, macOS, Linux, and WSL."""
     if not path.exists():
         print(c_red(f"  ! Folder does not exist (no files were saved): {path}"))
         return
@@ -1901,6 +1941,7 @@ def set_course_download_root_flow(
     courses_html: str | None,
     extra_courses: list[dict] | None,
 ) -> list[dict] | None:
+    """Let the user bind or clear a per-course default download root using the folder navigator."""
     showing_more = False
     while True:
         display_list = extra_courses if (showing_more and extra_courses) else courses
@@ -1949,6 +1990,7 @@ def set_course_download_root_flow(
 
 
 def _mask_secret(value: str | None) -> str:
+    """Mask a saved password with bullets before displaying it in the configuration menu."""
     return "*" * min(len(value), 8) if value else "(not set)"
 
 
@@ -2061,6 +2103,7 @@ def _edit_defaults_menu(cfg: dict) -> bool:
 
 
 def run_config_menu(cfg: dict) -> None:
+    """Run the interactive -config menu for credentials, defaults, and per-course roots."""
     session: requests.Session | None = None
     sesskey = ""
     courses_html: str | None = None
@@ -2117,6 +2160,7 @@ def run_config_menu(cfg: dict) -> None:
 
 
 def post_download_menu(dest_dir: Path) -> object:
+    """Show the post-download actions (open destination folder, navigate back, or jump to courses)."""
     print_header("Next Step")
     print("│  [1] Go to directory")
     print_footer("back = files", "courses = courses", "exit = quit")
@@ -2134,6 +2178,7 @@ def post_download_menu(dest_dir: Path) -> object:
 # ── Main download workflow ────────────────────────────────────────────────────
 
 def _auto_select_last(files: list[dict], mode: str, count: int) -> list[dict]:
+    """Select the last N files or last N sections for the -last -f/-s CLI shortcuts."""
     ordered = sorted(
         files,
         key=lambda x: (
@@ -2157,6 +2202,7 @@ def _auto_select_last(files: list[dict], mode: str, count: int) -> list[dict]:
 def _path_claim_key(path: Path) -> str:
     # Windows (NTFS) and macOS (default APFS) are case-insensitive, while PosixPath on macOS is
     # case-sensitive in Python — casefold on both so two threads never write to the same inode.
+    """Normalize a resolved path for cross-platform duplicate-download locking."""
     s = unicodedata.normalize("NFC", str(path))
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return s.casefold()
@@ -2169,6 +2215,7 @@ def _download_selected_items(
     picks: list[int],
     dest_dir: Path,
 ) -> tuple[int, int, int]:
+    """Download or export all selected items in parallel and return (ok, skipped, failed) counts."""
     claimed_paths: set[str] = set()
 
     def _process_one(n: int) -> tuple[str, str]:
@@ -2255,6 +2302,7 @@ def _download_selected_items(
 
 
 def main() -> None:
+    """Entry point: parse CLI flags, authenticate, loop through courses/tabs/files, and clean up caches."""
     cfg = load_config(CONFIG_PATH)
     if has_config_flag(sys.argv[1:]):
         run_config_menu(cfg)

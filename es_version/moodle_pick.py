@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""
+moodle-pick — CLI interactiva para explorar cursos de Moodle y descargar
+selectivamente archivos, enlaces, páginas, tareas, talleres, entregas y foros.
+"""
 import getpass
 import html as html_lib
 import json
@@ -169,6 +173,7 @@ SUBIR_TAB = object()
 
 class IrACursos(Exception):
     # Señal para saltar directamente a la lista de cursos desde cualquier submenú
+    """Señal lanzada desde cualquier submenú para volver directamente a la lista de cursos."""
     pass
 
 
@@ -191,13 +196,6 @@ def _habilitar_colores_ansi() -> bool:
     return True
 
 
-# Garantiza que los bordes y símbolos Unicode se impriman bien incluso en consolas Windows heredadas
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 
 _USAR_COLORES = _habilitar_colores_ansi()
 _ROJO = "\033[31m" if _USAR_COLORES else ""
@@ -207,24 +205,29 @@ _RESET = "\033[0m" if _USAR_COLORES else ""
 
 
 def c_rojo(texto: str) -> str:
+    """Colorea un mensaje de error o advertencia en rojo ANSI cuando la terminal lo soporta."""
     return f"{_ROJO}{texto}{_RESET}" if _ROJO else texto
 
 
 def c_verde(texto: str) -> str:
+    """Colorea un mensaje de éxito en verde ANSI cuando la terminal lo soporta."""
     return f"{_VERDE}{texto}{_RESET}" if _VERDE else texto
 
 
 def c_opcion(texto: str) -> str:
+    """Resalta la barra de comandos y opciones en blanco negrita cuando hay soporte ANSI."""
     return f"{_BLANCO_NEGRITA}{texto}{_RESET}" if _BLANCO_NEGRITA else texto
 
 
 def imprimir_encabezado(titulo: str) -> None:
+    """Imprime el borde superior y el título de un panel minimalista en consola."""
     print(f"\n┌─ {titulo}")
     print("│")
 
 
 def imprimir_pie(*opciones: str) -> None:
     # Cierra la caja y muestra las opciones repetidas una sola vez en blanco negrita fuera de ella
+    """Cierra el panel actual e imprime los comandos globales una sola vez fuera de la caja."""
     print("└─────────────────────────────────────────")
     barra = " | ".join(op for op in opciones if op)
     if barra:
@@ -234,6 +237,7 @@ def imprimir_pie(*opciones: str) -> None:
 def pedir_entrada(
     mensaje: str, permitir_atras: bool = False, permitir_cursos: bool = True
 ) -> str | object:
+    """Lee texto del usuario interpretando atajos globales como salir, atras y cursos."""
     valor = input(mensaje).strip()
     minusc = valor.lower()
     if minusc == "salir":
@@ -247,6 +251,7 @@ def pedir_entrada(
 
 
 def pedir_contrasena(mensaje: str) -> str:
+    """Lee una contraseña oculta en consola permitiendo aún escribir 'salir'."""
     valor = getpass.getpass(mensaje)
     if valor.strip().lower() == "salir":
         print("\n  ¡Hasta luego!")
@@ -258,6 +263,7 @@ def pedir_contrasena(mensaje: str) -> str:
 
 def limpiar_nombre(nombre: str | None, max_largo: int = 100) -> str:
     # Normaliza acentos descompuestos (NFD de macOS) a NFC para mantener consistencia en todo sistema
+    """Limpia un nombre de archivo para que sea seguro en Windows, macOS y Linux."""
     crudo = unicodedata.normalize("NFC", str(nombre or ""))
     limpio = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", crudo).strip(" .")
     if not limpio:
@@ -288,6 +294,7 @@ def limpiar_nombre(nombre: str | None, max_largo: int = 100) -> str:
 
 
 def limpiar_ruta_relativa(texto: str) -> Path:
+    """Divide y limpia una ruta relativa ingresada por el usuario bloqueando saltos con '..'."""
     partes = [p for p in re.split(r"[\\/]+", str(texto or "").strip()) if p and p not in (".", "..")]
     if not partes:
         return Path(".")
@@ -330,6 +337,7 @@ def validar_ruta_carpeta(crudo: str | None) -> Path | None:
 
 def corregir_codificacion(texto: str) -> str:
     # Algunos servidores envían nombres UTF-8 interpretados como Latin-1 ('SESIÃ“N' -> 'SESIÓN')
+    """Repara textos con doble codificación Latin-1/UTF-8 frecuentes en Moodle."""
     try:
         return texto.encode("latin-1").decode("utf-8")
     except (UnicodeEncodeError, UnicodeDecodeError):
@@ -337,6 +345,7 @@ def corregir_codificacion(texto: str) -> str:
 
 
 def interpretar_fecha_http(cabecera: str | None) -> datetime | None:
+    """Convierte una cabecera HTTP Last-Modified en un datetime local sin zona horaria."""
     if not cabecera:
         return None
     try:
@@ -347,6 +356,7 @@ def interpretar_fecha_http(cabecera: str | None) -> datetime | None:
 
 
 def formatear_fecha(dt: datetime | None, con_hora: bool = False) -> str:
+    """Formatea un datetime como AAAA-MM-DD, usando la fecha de hoy si falta."""
     if not dt:
         return "Sin fecha"
     return dt.strftime("%Y-%m-%d %H:%M" if con_hora else "%Y-%m-%d")
@@ -354,6 +364,7 @@ def formatear_fecha(dt: datetime | None, con_hora: bool = False) -> str:
 
 def letra_seccion(indice: int) -> str:
     # 0 -> 'a', 25 -> 'z', 26 -> 'aa', etc.
+    """Convierte un índice de sección desde cero en letras tipo Excel (a..z, aa..)."""
     caracteres = []
     n = indice
     while True:
@@ -369,6 +380,7 @@ def letra_seccion(indice: int) -> str:
 def interpretar_hilos(valor) -> int:
     # Toma los hilos directamente del JSON sin poner un tope máximo; si no es válido, usa 0 (secuencial).
     # En Python bool hereda de int, así que descartamos booleanos explícitamente.
+    """Convierte el número de hilos configurado tratando valores inválidos o negativos como 0."""
     if isinstance(valor, bool) or valor is None:
         return 0
     if isinstance(valor, int):
@@ -379,6 +391,7 @@ def interpretar_hilos(valor) -> int:
 
 
 def ejecutar_en_paralelo(fn, items: list, hilos: int | None = None) -> list:
+    """Aplica una función en paralelo cuando HILOS > 1 preservando el orden de entrada."""
     cantidad = HILOS if hilos is None else interpretar_hilos(hilos)
     if cantidad <= 0 or len(items) <= 1:
         return [fn(item) for item in items]
@@ -387,6 +400,7 @@ def ejecutar_en_paralelo(fn, items: list, hilos: int | None = None) -> list:
 
 
 def config_por_defecto() -> dict:
+    """Devuelve la estructura JSON inicial para credenciales, valores por defecto y cursos."""
     return {
         "credenciales": {"usuario": None, "contrasena": None},
         "por_defecto": {"url_base": None, "carpeta_raiz": None, "hilos": 6},
@@ -395,10 +409,12 @@ def config_por_defecto() -> dict:
 
 
 def guardar_configuracion(ruta: Path, config: dict) -> None:
+    """Guarda la configuración JSON en disco con formato UTF-8 legible."""
     ruta.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _limpiar_cadena_opcional(val) -> str | None:
+    """Normaliza un texto opcional de configuración convirtiendo vacíos o 'none' en None."""
     if val is None or isinstance(val, (bool, list, dict)):
         return None
     texto = unicodedata.normalize("NFC", str(val).strip())
@@ -406,6 +422,7 @@ def _limpiar_cadena_opcional(val) -> str | None:
 
 
 def cargar_configuracion(ruta: Path) -> dict:
+    """Carga moodle_config_es.json (creándolo con valores por defecto si falta o está dañado)."""
     config = config_por_defecto()
     if not ruta.exists():
         guardar_configuracion(ruta, config)
@@ -445,6 +462,7 @@ def cargar_configuracion(ruta: Path) -> dict:
 
 
 def aplicar_config_ejecucion(config: dict) -> None:
+    """Aplica el número de hilos y la carpeta raíz configurados a las variables globales."""
     global HILOS, DIR_TRABAJO
     dflt = config.get("por_defecto") if isinstance(config, dict) else None
     if not isinstance(dflt, dict):
@@ -458,6 +476,7 @@ def aplicar_config_ejecucion(config: dict) -> None:
 
 
 def tiene_bandera_config(argv: list[str]) -> bool:
+    """Verifica si el programa se inició con la bandera -config."""
     return "-config" in [str(a).strip().lower() for a in argv]
 
 
@@ -491,6 +510,7 @@ def analizar_argumentos_cli(argv: list[str]) -> tuple[str | None, int]:
 # ── Autenticación en Moodle y consulta de cursos ──────────────────────────────
 
 def validar_url_moodle(sesion: requests.Session, url: str) -> tuple[str | None, str]:
+    """Verifica la URL base de Moodle (probando /moodle automáticamente) y extrae el logintoken."""
     url_limpia = str(url or "").strip().rstrip("/")
     analizada = urlparse(url_limpia)
     if analizada.scheme not in ("http", "https") or not analizada.netloc:
@@ -535,6 +555,7 @@ def validar_url_moodle(sesion: requests.Session, url: str) -> tuple[str | None, 
 
 
 def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
+    """Crea una requests.Session autenticada usando la configuración guardada o pidiendo datos."""
     global URL_BASE
     aplicar_config_ejecucion(config)
 
@@ -633,6 +654,7 @@ def crear_sesion(config: dict) -> tuple[requests.Session, str, str]:
 
 
 def _extraer_enlaces_cursos(contenedor) -> list[dict]:
+    """Extrae cursos únicos (id, nombre, url) a partir de un fragmento HTML."""
     vistos: set[int] = set()
     cursos: list[dict] = []
     for enlace in contenedor.select('a[href*="/course/view.php?id="]'):
@@ -652,6 +674,7 @@ def _extraer_enlaces_cursos(contenedor) -> list[dict]:
 def obtener_todos_los_cursos(
     sesion: requests.Session, sesskey: str, html_precargado: str | None = None
 ) -> list[dict]:
+    """Obtiene todos los cursos matriculados mediante la API AJAX de Moodle o HTML de respaldo."""
     if sesskey:
         url_ajax = f"{URL_BASE}/lib/ajax/service.php?sesskey={sesskey}"
         carga = [{
@@ -691,6 +714,7 @@ def obtener_cursos_actuales(
     sesion: requests.Session, sesskey: str, html_precargado: str | None = None
 ) -> list[dict]:
     # Si existe la pestaña 'Semestre actual' (ej. Univalle), muestra esos cursos; si no, carga todos
+    """Devuelve los cursos del semestre actual o todos los cursos si no existe ese bloque."""
     texto_html = html_precargado if html_precargado is not None else sesion.get(f"{URL_BASE}/my/courses.php", timeout=25).text
     sopa = BeautifulSoup(texto_html, "html.parser")
 
@@ -719,6 +743,7 @@ def cargar_cursos_extra(
     sesskey: str,
     html_cursos: str | None,
 ) -> list[dict]:
+    """Obtiene los cursos que no aparecen en la lista del semestre actual para la vista 'mas'."""
     print("\n  ↻ Cargando el resto de los cursos...")
     ids_actuales = {c["id"] for c in cursos}
     todos = obtener_todos_los_cursos(sesion, sesskey, html_precargado=html_cursos)
@@ -729,6 +754,7 @@ def cargar_cursos_extra(
 # ── Detección y descarga de recursos ──────────────────────────────────────────
 
 def agregar_parametro_url(url: str, clave: str, valor: str) -> str:
+    """Agrega o reemplaza un parámetro en la query de una URL sin dañar los demás."""
     analizada = urlparse(url)
     qs = parse_qs(analizada.query, keep_blank_values=True)
     qs[clave] = [valor]
@@ -737,6 +763,7 @@ def agregar_parametro_url(url: str, clave: str, valor: str) -> str:
 
 def extraer_url_pluginfile_incrustada(texto_html: str, url_base: str) -> str | None:
     # Moodle suele envolver PDFs y documentos dentro de una página HTML con <object> o <iframe>
+    """Busca un enlace directo /pluginfile.php/ dentro de una página HTML envolvente."""
     sopa = BeautifulSoup(texto_html, "html.parser")
     for css, attr in (
         ('object[data*="/pluginfile.php/"]', "data"),
@@ -762,6 +789,7 @@ def _tiene_extension_real(nombre: str) -> bool:
 
 
 def resolver_nombre_desde_respuesta(resp: requests.Response, nombre_respaldo: str) -> str:
+    """Determina el mejor nombre de archivo desde Content-Disposition, la URL final y el tipo MIME."""
     respaldo = limpiar_nombre(corregir_codificacion(nombre_respaldo), 120)
     nombre_archivo = None
 
@@ -838,6 +866,7 @@ def resolver_metadatos_recurso(
 
 
 def extraer_fecha_seccion(el_seccion, nombre_seccion: str) -> datetime | None:
+    """Deduce la fecha de una sección a partir de patrones en español o inglés en su título o HTML."""
     el_tiempo = el_seccion.select_one("time[datetime]")
     if el_tiempo and el_tiempo.get("datetime"):
         try:
@@ -881,6 +910,7 @@ def extraer_fecha_seccion(el_seccion, nombre_seccion: str) -> datetime | None:
 
 def extraer_titulo_seccion_limpio(sec) -> str:
     # Limpia textos auxiliares de Moodle ("Seleccionar sección ... Colapsar Expandir ...")
+    """Extrae el título limpio de una sección eliminando textos ocultos de accesibilidad."""
     el_titulo = sec.select_one(
         ".sectionname a, .sectionname, h3.sectionname, [data-for='section_title'] a, "
         "[data-for='section_title'], h2, h3"
@@ -1004,6 +1034,7 @@ def obtener_archivos_curso(
 
 
 def resolver_enlace_externo(sesion: requests.Session, url_mod: str) -> str:
+    """Sigue una actividad /mod/url/ de Moodle para descubrir la URL externa real."""
     r = sesion.get(agregar_parametro_url(url_mod, "redirect", "1"), allow_redirects=True, timeout=20)
     if "/mod/url/view.php" not in r.url and "/login/" not in r.url:
         return r.url
@@ -1013,6 +1044,7 @@ def resolver_enlace_externo(sesion: requests.Session, url_mod: str) -> str:
 
 
 def guardar_enlace_en_md(dir_destino: Path, nombre: str, enlace: str) -> Path:
+    """Agrega una entrada única 'nombre: url' en links.md de forma segura entre hilos."""
     etiqueta = re.sub(r"^\[ENLACE\]\s*", "", str(nombre or ""), flags=re.I).strip() or "enlace"
     entrada = f"{etiqueta}:{enlace}"
     with _CANDADO_DISCO:
@@ -1026,6 +1058,7 @@ def guardar_enlace_en_md(dir_destino: Path, nombre: str, enlace: str) -> Path:
 
 
 def _html_a_markdown(el) -> str:
+    """Convierte fragmentos HTML de Moodle (títulos, listas, enlaces, saltos) en Markdown limpio."""
     if el is None:
         return ""
     texto = str(el)
@@ -1307,6 +1340,7 @@ def guardar_foro_md(sesion: requests.Session, url_foro: str, etiqueta: str, dir_
 
 
 def guardar_pagina_moodle_html(sesion: requests.Session, url_pagina: str, destino: Path) -> Path:
+    """Guarda una página de Moodle (/mod/page/) como un archivo HTML autónomo con estilos."""
     r = sesion.get(url_pagina, allow_redirects=True, timeout=30)
     r.raise_for_status()
     if "/login/" in r.url:
@@ -1436,6 +1470,7 @@ def seleccionar_curso(
     permitir_atras: bool = False,
     prefijo_titulo: str = "Cursos",
 ) -> dict | str | object:
+    """Muestra la lista de cursos (semestre actual o 'mas') y devuelve la elección del usuario."""
     subtitulo = "Todos / Otros semestres" if mostrando_mas else "Semestre actual"
     imprimir_encabezado(f"{prefijo_titulo} — {subtitulo}")
     for i, c in enumerate(cursos, start=1):
@@ -1466,6 +1501,7 @@ def seleccionar_curso(
 
 
 def mostrar_archivos_agrupados(archivos: list[dict]) -> tuple[list[dict], dict[str, list[int]]]:
+    """Muestra los recursos ordenados de antiguo a reciente, agrupados por fecha y sección."""
     grupos: dict[str, list[dict]] = defaultdict(list)
     for a in archivos:
         grupos[formatear_fecha(a.get("fecha"), con_hora=False)].append(a)
@@ -1498,6 +1534,7 @@ def mostrar_archivos_agrupados(archivos: list[dict]) -> tuple[list[dict], dict[s
 def interpretar_seleccion(
     texto: str, max_idx: int, mapa_secciones: dict[str, list[int]]
 ) -> tuple[list[int], list[str]]:
+    """Interpreta números, rangos (1-3, 3..) y letras de sección (a, a-c, b..) en índices desde 1."""
     if max_idx <= 0:
         return [], ["no hay archivos disponibles"]
 
@@ -1579,6 +1616,7 @@ def pedir_seleccion_archivos(
     permitir_atras: bool = True,
     permitir_cd_up: bool = False,
 ) -> list[int] | tuple[str, list[int]] | object:
+    """Pide al usuario elegir archivos, consultar extensiones (e -<sel>) o navegar hacia atrás/arriba."""
     op_ext = "" if en_vista_previa else "e -<sel> = extensiones"
     # Deja 'cd ..' para subir de pestaña y reserva 'atras' solo para salir de la vista de extensiones
     op_atras = "atras = todos" if (en_vista_previa and permitir_atras) else ""
@@ -1768,6 +1806,7 @@ def extraer_filas_pestanas_curso(texto_html: str, url_curso: str) -> list[list[d
 
 
 def pagina_tiene_descargables(texto_html: str) -> bool:
+    """Comprueba si una página de curso o pestaña de Moodle contiene recursos descargables."""
     sopa = BeautifulSoup(texto_html, "html.parser")
     alcance = sopa.select_one("#region-main, main, .course-content") or sopa
     return bool(alcance.select_one(_SELECTOR_DESCARGABLES))
@@ -1862,6 +1901,7 @@ def seleccionar_pestana_curso(
 
 
 def abrir_carpeta(ruta: Path) -> None:
+    """Abre una carpeta local en el explorador del sistema en Windows, macOS, Linux y WSL."""
     if not ruta.exists():
         print(c_rojo(f"  ! La carpeta no existe (no se guardaron archivos): {ruta}"))
         return
@@ -1901,6 +1941,7 @@ def configurar_raiz_curso(
     html_cursos: str | None,
     cursos_extra: list[dict] | None,
 ) -> list[dict] | None:
+    """Permite asignar o borrar la carpeta raíz por defecto de un curso usando el navegador local."""
     mostrando_mas = False
     while True:
         lista_visible = cursos_extra if (mostrando_mas and cursos_extra) else cursos
@@ -1949,6 +1990,7 @@ def configurar_raiz_curso(
 
 
 def _enmascarar_secreto(valor: str | None) -> str:
+    """Oculta una contraseña guardada con viñetas antes de mostrarla en el menú de configuración."""
     return "*" * min(len(valor), 8) if valor else "(sin configurar)"
 
 
@@ -2061,6 +2103,7 @@ def _menu_editar_defaults(config: dict) -> bool:
 
 
 def menu_configuracion(config: dict) -> None:
+    """Ejecuta el menú interactivo -config para editar credenciales, valores por defecto y raíces."""
     sesion: requests.Session | None = None
     sesskey = ""
     html_cursos: str | None = None
@@ -2117,6 +2160,7 @@ def menu_configuracion(config: dict) -> None:
 
 
 def menu_siguiente_paso(dir_destino: Path) -> object:
+    """Muestra las acciones tras descargar (abrir carpeta destino, volver o ir a cursos)."""
     imprimir_encabezado("Siguiente paso")
     print("│  [1] Ir a la carpeta")
     imprimir_pie("atras = archivos", "cursos = cursos", "salir = terminar")
@@ -2134,6 +2178,7 @@ def menu_siguiente_paso(dir_destino: Path) -> object:
 # ── Flujo principal de descarga ───────────────────────────────────────────────
 
 def _autoseleccionar_ultimos(archivos: list[dict], modo: str, cantidad: int) -> list[dict]:
+    """Selecciona los últimos N archivos o últimas N secciones para los atajos CLI -last -f/-s."""
     ordenados = sorted(
         archivos,
         key=lambda x: (
@@ -2157,6 +2202,7 @@ def _autoseleccionar_ultimos(archivos: list[dict], modo: str, cantidad: int) -> 
 def _clave_reserva_ruta(ruta: Path) -> str:
     # Windows (NTFS) y macOS (APFS por defecto) ignoran mayúsculas/minúsculas, pero PosixPath en
     # macOS sí las distingue en Python; normalizamos para que dos hilos no pisen el mismo archivo.
+    """Normaliza una ruta resuelta para evitar colisiones de descarga entre hilos en cualquier SO."""
     texto = unicodedata.normalize("NFC", str(ruta))
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return texto.casefold()
@@ -2169,6 +2215,7 @@ def _descargar_elementos_elegidos(
     elegidos: list[int],
     dir_destino: Path,
 ) -> tuple[int, int, int]:
+    """Descarga o exporta los elementos elegidos en paralelo y devuelve (ok, omitidos, fallidos)."""
     rutas_reservadas: set[str] = set()
 
     def _procesar_uno(n: int) -> tuple[str, str]:
@@ -2255,6 +2302,7 @@ def _descargar_elementos_elegidos(
 
 
 def principal() -> None:
+    """Punto de entrada: lee banderas CLI, inicia sesión, gestiona cursos/pestañas/descargas y limpia caché."""
     config = cargar_configuracion(RUTA_CONFIG)
     if tiene_bandera_config(sys.argv[1:]):
         menu_configuracion(config)
