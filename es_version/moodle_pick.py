@@ -175,8 +175,8 @@ class IrACursos(Exception):
 # ── Utilidades de interfaz en consola ─────────────────────────────────────────
 
 def _habilitar_colores_ansi() -> bool:
-    """Habilita colores ANSI en Windows, macOS y Linux (respeta NO_COLOR y salidas redirigidas)."""
-    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+    """Habilita colores ANSI en Windows, macOS y Linux (respeta NO_COLOR, terminales dumb y salidas redirigidas)."""
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM", "").lower() == "dumb" or not sys.stdout.isatty():
         return False
     if sys.platform.startswith("win"):
         try:
@@ -189,6 +189,14 @@ def _habilitar_colores_ansi() -> bool:
         except Exception:
             return False
     return True
+
+
+# Garantiza que los bordes y símbolos Unicode se impriman bien incluso en consolas Windows heredadas
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 _USAR_COLORES = _habilitar_colores_ansi()
@@ -1863,17 +1871,21 @@ def abrir_carpeta(ruta: Path) -> None:
         elif sys.platform == "darwin":
             subprocess.Popen(["open", str(ruta)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
-            # Soporta escritorios Linux (xdg-open / gio) y WSL sobre Windows (wslview)
+            # Soporta escritorios Linux (xdg-open / gio) y WSL sobre Windows (wslview / explorer.exe)
             abridor = (
                 shutil.which("xdg-open")
                 or shutil.which("wslview")
                 or (["gio", "open"] if shutil.which("gio") else None)
             )
-            if abridor is None:
+            if abridor is None and shutil.which("explorer.exe") and shutil.which("wslpath"):
+                ruta_win = subprocess.check_output(["wslpath", "-w", str(ruta)], text=True).strip()
+                subprocess.Popen(["explorer.exe", ruta_win], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif abridor is None:
                 print(c_rojo(f"  ! No se detectó un gestor de archivos gráfico en este sistema. Ruta: {ruta}"))
                 return
-            cmd = [*abridor, str(ruta)] if isinstance(abridor, list) else [abridor, str(ruta)]
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                cmd = [*abridor, str(ruta)] if isinstance(abridor, list) else [abridor, str(ruta)]
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(c_verde(f"  ✓ Carpeta abierta: {ruta}"))
     except Exception as e:
         print(c_rojo(f"  ✗ No se pudo abrir la carpeta: {e}"))

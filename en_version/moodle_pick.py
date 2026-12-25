@@ -175,8 +175,8 @@ class GoToCourses(Exception):
 # ── Terminal UI helpers ───────────────────────────────────────────────────────
 
 def _enable_ansi_colors() -> bool:
-    """Enable ANSI colors on Windows, macOS, and Linux (respects NO_COLOR and non-TTY pipes)."""
-    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+    """Enable ANSI colors on Windows, macOS, and Linux (respects NO_COLOR, dumb terminals, and pipes)."""
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM", "").lower() == "dumb" or not sys.stdout.isatty():
         return False
     if sys.platform.startswith("win"):
         try:
@@ -189,6 +189,14 @@ def _enable_ansi_colors() -> bool:
         except Exception:
             return False
     return True
+
+
+# Ensure box-drawing and status symbols print cleanly even on legacy Windows codepages
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 _USE_COLORS = _enable_ansi_colors()
@@ -1869,11 +1877,15 @@ def open_directory(path: Path) -> None:
                 or shutil.which("wslview")
                 or (["gio", "open"] if shutil.which("gio") else None)
             )
-            if opener is None:
+            if opener is None and shutil.which("explorer.exe") and shutil.which("wslpath"):
+                win_path = subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
+                subprocess.Popen(["explorer.exe", win_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif opener is None:
                 print(c_red(f"  ! No GUI file manager detected on this system. Path: {path}"))
                 return
-            cmd = [*opener, str(path)] if isinstance(opener, list) else [opener, str(path)]
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                cmd = [*opener, str(path)] if isinstance(opener, list) else [opener, str(path)]
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(c_green(f"  ✓ Opened folder: {path}"))
     except Exception as e:
         print(c_red(f"  ✗ Could not open folder: {e}"))
