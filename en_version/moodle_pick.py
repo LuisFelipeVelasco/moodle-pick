@@ -265,8 +265,8 @@ def clean_name(name: str | None, max_len: int = 100) -> str:
     # Normalize macOS NFD decomposed accents to NFC so names match consistently on all OSes
     """Sanitize a filename so it is safe on Windows, macOS, and Linux filesystems."""
     raw = unicodedata.normalize("NFC", str(name or ""))
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip(" .")
-    if not cleaned:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip().rstrip(".")
+    if not cleaned or not cleaned.strip(" ."):
         return "untitled"
 
     # Only treat a trailing '.ext' (1-10 alphanumeric chars, no spaces) as a real file extension;
@@ -356,7 +356,7 @@ def parse_http_date(header_val: str | None) -> datetime | None:
 
 
 def fmt_date(dt: datetime | None, with_time: bool = False) -> str:
-    """Format a datetime as YYYY-MM-DD, falling back to today's date when unavailable."""
+    """Format a datetime as YYYY-MM-DD, returning 'No date' when unavailable."""
     if not dt:
         return "No date"
     return dt.strftime("%Y-%m-%d %H:%M" if with_time else "%Y-%m-%d")
@@ -414,7 +414,7 @@ def save_config(path: Path, cfg: dict) -> None:
 
 
 def _clean_optional_str(val) -> str | None:
-    """Normalize an optional config string, converting blanks or 'none' into None."""
+    """Normalize an optional config string, converting blank values into None."""
     if val is None or isinstance(val, (bool, list, dict)):
         return None
     s = unicodedata.normalize("NFC", str(val).strip())

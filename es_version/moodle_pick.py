@@ -265,8 +265,8 @@ def limpiar_nombre(nombre: str | None, max_largo: int = 100) -> str:
     # Normaliza acentos descompuestos (NFD de macOS) a NFC para mantener consistencia en todo sistema
     """Limpia un nombre de archivo para que sea seguro en Windows, macOS y Linux."""
     crudo = unicodedata.normalize("NFC", str(nombre or ""))
-    limpio = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", crudo).strip(" .")
-    if not limpio:
+    limpio = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", crudo).strip().rstrip(".")
+    if not limpio or not limpio.strip(" ."):
         return "sin_titulo"
 
     # Solo trata como extensión un '.ext' final corto y alfanumérico; así títulos como
@@ -356,7 +356,7 @@ def interpretar_fecha_http(cabecera: str | None) -> datetime | None:
 
 
 def formatear_fecha(dt: datetime | None, con_hora: bool = False) -> str:
-    """Formatea un datetime como AAAA-MM-DD, usando la fecha de hoy si falta."""
+    """Formatea un datetime como AAAA-MM-DD, devolviendo 'Sin fecha' si falta."""
     if not dt:
         return "Sin fecha"
     return dt.strftime("%Y-%m-%d %H:%M" if con_hora else "%Y-%m-%d")
@@ -414,7 +414,7 @@ def guardar_configuracion(ruta: Path, config: dict) -> None:
 
 
 def _limpiar_cadena_opcional(val) -> str | None:
-    """Normaliza un texto opcional de configuración convirtiendo vacíos o 'none' en None."""
+    """Normaliza un texto opcional de configuración convirtiendo cadenas vacías en None."""
     if val is None or isinstance(val, (bool, list, dict)):
         return None
     texto = unicodedata.normalize("NFC", str(val).strip())
