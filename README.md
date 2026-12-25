@@ -77,7 +77,7 @@ You can also edit `en_version/moodle_config.json` directly:
     "password": "your_password"
   },
   "default": {
-    "base_url": "https://campusvirtual.univalle.edu.co/moodle",
+    "base_url": "url_moodle", // e.g., https://campusvirtual.univalle.edu.co/moodle
     "download_root": null,
     "threads": 6
   },
@@ -94,7 +94,7 @@ Or `es_version/moodle_config_es.json` for the Spanish version:
     "contrasena": "tu_contrasena"
   },
   "por_defecto": {
-    "url_base": "https://campusvirtual.univalle.edu.co/moodle",
+    "url_base": "url_moodle", // p. ej., https://campusvirtual.univalle.edu.co/moodle
     "carpeta_raiz": null,
     "hilos": 6
   },
