@@ -1851,3 +1851,243 @@ def abrir_carpeta(ruta: Path) -> None:
         print(f"  ✗ No se pudo abrir la carpeta: {e}")
 
 
+# ── Menú interactivo de -config ───────────────────────────────────────────────
+
+def configurar_raiz_curso(
+    config: dict,
+    cursos: list[dict],
+    sesion: requests.Session,
+    sesskey: str,
+    html_cursos: str | None,
+    cursos_extra: list[dict] | None,
+) -> list[dict] | None:
+    mostrando_mas = False
+    while True:
+        lista_visible = cursos_extra if (mostrando_mas and cursos_extra) else cursos
+        elegido = seleccionar_curso(
+            lista_visible,
+            mostrando_mas=mostrando_mas,
+            raices_guardadas=config["cursos"],
+            permitir_atras=True,
+            prefijo_titulo="Raíz del curso",
+        )
+        if elegido is ATRAS:
+            return cursos_extra
+        if elegido == "mas":
+            if cursos_extra is None:
+                cursos_extra = cargar_cursos_extra(cursos, sesion, sesskey, html_cursos)
+            if not cursos_extra:
+                print("  ! No se encontraron cursos adicionales.")
+                continue
+            mostrando_mas = True
+            continue
+        if elegido == "cursos":
+            mostrando_mas = False
+            continue
+
+        curso_sel = elegido
+        raiz_guardada = config["cursos"].get(curso_sel["nombre"])
+        dir_inicio = validar_ruta_carpeta(raiz_guardada) or DIR_TRABAJO
+        elegida = seleccionar_carpeta_destino(
+            dir_inicio,
+            titulo=f"Raíz del curso — {curso_sel['nombre']}",
+            etiqueta_enter="Enter = elegir esta carpeta",
+            etiqueta_atras="atras = cursos",
+            permitir_cursos=False,
+            permitir_borrar=True,
+        )
+        if elegida is ATRAS:
+            continue
+        if elegida is None:
+            config["cursos"].pop(curso_sel["nombre"], None)
+            guardar_configuracion(RUTA_CONFIG, config)
+            print(f"  ✓ Raíz eliminada para '{curso_sel['nombre']}'.")
+            continue
+        config["cursos"][curso_sel["nombre"]] = str(elegida)
+        guardar_configuracion(RUTA_CONFIG, config)
+        print(f"  ✓ Carpeta raíz guardada para '{curso_sel['nombre']}': {elegida}")
+
+
+def _enmascarar_secreto(valor: str | None) -> str:
+    return "*" * min(len(valor), 8) if valor else "(sin configurar)"
+
+
+def _menu_editar_credenciales(config: dict) -> bool:
+    """Edita credenciales en el JSON. Devuelve True si cambió usuario o contraseña."""
+    cambio = False
+    while True:
+        usuario_vis = config["credenciales"]["usuario"] or "(sin configurar)"
+        contra_vis = _enmascarar_secreto(config["credenciales"]["contrasena"])
+        imprimir_encabezado("Configuración — Credenciales")
+        print(f"│  [1] Usuario:    {usuario_vis}")
+        print(f"│  [2] Contraseña: {contra_vis}")
+        imprimir_pie("atras = menú", "salir = terminar")
+
+        opcion = pedir_entrada("  > Opción (1-2): ", permitir_atras=True, permitir_cursos=False)
+        if opcion is ATRAS:
+            return cambio
+        if opcion == "1":
+            print("  none = borrar | Enter = mantener | atras = menú | salir = terminar")
+            val = pedir_entrada("  > Nuevo usuario: ", permitir_atras=True, permitir_cursos=False)
+            if val is ATRAS or val == "":
+                continue
+            config["credenciales"]["usuario"] = None if val.lower() == "none" else val
+            guardar_configuracion(RUTA_CONFIG, config)
+            cambio = True
+            print("  ✓ Usuario actualizado.")
+            continue
+        if opcion == "2":
+            print("  none = borrar | Enter = mantener | salir = terminar")
+            val = pedir_contrasena("  > Nueva contraseña (oculta): ")
+            if val == "":
+                continue
+            config["credenciales"]["contrasena"] = None if val.strip().lower() == "none" else val
+            guardar_configuracion(RUTA_CONFIG, config)
+            cambio = True
+            print("  ✓ Contraseña actualizada.")
+            continue
+        print("  ! Escribe 1 o 2.")
+
+
+def _menu_editar_defaults(config: dict) -> bool:
+    """Edita los valores por defecto en el JSON. Devuelve True si cambió url_base."""
+    cambio_url = False
+    while True:
+        dflt = config["por_defecto"]
+        url_vis = dflt.get("url_base") or "(sin configurar)"
+        raiz_vis = dflt.get("carpeta_raiz") or "(directorio actual)"
+        hilos_vis = interpretar_hilos(dflt.get("hilos"))
+        imprimir_encabezado("Configuración — Valores por defecto")
+        print(f"│  [1] url_base:     {url_vis}")
+        print(f"│  [2] carpeta_raiz: {raiz_vis}")
+        print(f"│  [3] hilos:        {hilos_vis}")
+        imprimir_pie("atras = menú", "salir = terminar")
+
+        opcion = pedir_entrada("  > Opción (1-3): ", permitir_atras=True, permitir_cursos=False)
+        if opcion is ATRAS:
+            return cambio_url
+        if opcion == "1":
+            print("  none = borrar | Enter = mantener | atras = menú | salir = terminar")
+            val = pedir_entrada("  > Nueva url_base: ", permitir_atras=True, permitir_cursos=False)
+            if val is ATRAS or val == "":
+                continue
+            if val.lower() == "none":
+                dflt["url_base"] = None
+            else:
+                limpia = val.strip().rstrip("/")
+                analizada = urlparse(limpia)
+                if analizada.scheme not in ("http", "https") or not analizada.netloc:
+                    print("  ! La URL debe comenzar con http:// o https://")
+                    continue
+                dflt["url_base"] = limpia
+            guardar_configuracion(RUTA_CONFIG, config)
+            cambio_url = True
+            print("  ✓ url_base actualizada.")
+            continue
+        if opcion == "2":
+            print("  none = directorio actual | Enter = mantener | atras = menú | salir = terminar")
+            val = pedir_entrada("  > Nueva carpeta_raiz: ", permitir_atras=True, permitir_cursos=False)
+            if val is ATRAS or val == "":
+                continue
+            if val.lower() == "none":
+                dflt["carpeta_raiz"] = None
+            else:
+                resuelta = validar_ruta_carpeta(val)
+                if resuelta is None:
+                    print(f"  ! Ruta inválida (o apunta a un archivo): '{val}'")
+                    continue
+                dflt["carpeta_raiz"] = str(resuelta)
+            guardar_configuracion(RUTA_CONFIG, config)
+            aplicar_config_ejecucion(config)
+            print("  ✓ carpeta_raiz actualizada.")
+            continue
+        if opcion == "3":
+            print("  0 = secuencial | none = 0 | Enter = mantener | atras = menú | salir = terminar")
+            val = pedir_entrada("  > Nuevos hilos (>= 0): ", permitir_atras=True, permitir_cursos=False)
+            if val is ATRAS or val == "":
+                continue
+            if val.lower() == "none":
+                dflt["hilos"] = 0
+            elif val.isdigit():
+                dflt["hilos"] = int(val)
+            else:
+                print("  ! Escribe un entero mayor o igual a 0 (0, 1, 6, ...).")
+                continue
+            guardar_configuracion(RUTA_CONFIG, config)
+            aplicar_config_ejecucion(config)
+            print(f"  ✓ hilos actualizado a {dflt['hilos']}.")
+            continue
+        print("  ! Escribe 1, 2 o 3.")
+
+
+def menu_configuracion(config: dict) -> None:
+    sesion: requests.Session | None = None
+    sesskey = ""
+    html_cursos: str | None = None
+    cursos: list[dict] = []
+    cursos_extra: list[dict] | None = None
+
+    def _reiniciar_sesion() -> None:
+        nonlocal sesion, sesskey, html_cursos, cursos_extra
+        cursos.clear()
+        cursos_extra = None
+        html_cursos = None
+        sesskey = ""
+        if sesion is not None:
+            sesion.cookies.clear()
+            sesion.close()
+            sesion = None
+
+    try:
+        while True:
+            imprimir_encabezado("Configuración")
+            print(f"│  Archivo: {RUTA_CONFIG}")
+            print("│")
+            print("│  [1] Editar credenciales")
+            print("│  [2] Editar valores por defecto")
+            print("│  [3] Editar carpeta raíz de cursos")
+            imprimir_pie("salir = terminar")
+
+            opcion = pedir_entrada("  > Opción (1-3): ", permitir_atras=False, permitir_cursos=False)
+            if opcion == "1":
+                if _menu_editar_credenciales(config):
+                    _reiniciar_sesion()
+                continue
+            if opcion == "2":
+                if _menu_editar_defaults(config):
+                    _reiniciar_sesion()
+                continue
+            if opcion == "3":
+                if sesion is None or not cursos:
+                    _reiniciar_sesion()
+                    sesion, sesskey, html_cursos = crear_sesion(config)
+                    cursos = obtener_cursos_actuales(sesion, sesskey, html_precargado=html_cursos)
+                    if not cursos:
+                        print("  ✗ No se encontraron cursos.")
+                        continue
+                cursos_extra = configurar_raiz_curso(
+                    config, cursos, sesion, sesskey, html_cursos, cursos_extra
+                )
+                continue
+            print("  ! Escribe 1, 2 o 3.")
+    except (KeyboardInterrupt, EOFError):
+        print("\n\n  Interrumpido. ¡Hasta luego!")
+    finally:
+        _reiniciar_sesion()
+
+
+def menu_siguiente_paso(dir_destino: Path) -> object:
+    imprimir_encabezado("Siguiente paso")
+    print("│  [1] Ir a la carpeta")
+    imprimir_pie("atras = archivos", "cursos = cursos", "salir = terminar")
+
+    while True:
+        opcion = pedir_entrada("  > Opción: ", permitir_atras=True)
+        if opcion is ATRAS:
+            return ATRAS
+        if opcion == "1":
+            abrir_carpeta(dir_destino)
+            continue
+        print("  ! Escribe 1.")
+
+

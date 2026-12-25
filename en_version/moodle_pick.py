@@ -1851,3 +1851,243 @@ def open_directory(path: Path) -> None:
         print(f"  ✗ Could not open folder: {e}")
 
 
+# ── Interactive -config menu ──────────────────────────────────────────────────
+
+def set_course_download_root_flow(
+    cfg: dict,
+    courses: list[dict],
+    session: requests.Session,
+    sesskey: str,
+    courses_html: str | None,
+    extra_courses: list[dict] | None,
+) -> list[dict] | None:
+    showing_more = False
+    while True:
+        display_list = extra_courses if (showing_more and extra_courses) else courses
+        selected = select_course(
+            display_list,
+            showing_more=showing_more,
+            saved_roots=cfg["courses"],
+            allow_back=True,
+            header_prefix="Set Course Root",
+        )
+        if selected is BACK:
+            return extra_courses
+        if selected == "more":
+            if extra_courses is None:
+                extra_courses = load_extra_courses(courses, session, sesskey, courses_html)
+            if not extra_courses:
+                print("  ! No additional courses found.")
+                continue
+            showing_more = True
+            continue
+        if selected == "courses":
+            showing_more = False
+            continue
+
+        chosen = selected
+        saved_root = cfg["courses"].get(chosen["fullname"])
+        start_dir = validate_folder_path(saved_root) or WORK_DIR
+        picked = select_destination_dir(
+            start_dir,
+            title=f"Set Root — {chosen['fullname']}",
+            enter_label="Enter = select this folder",
+            back_label="back = courses",
+            allow_courses=False,
+            allow_clear=True,
+        )
+        if picked is BACK:
+            continue
+        if picked is None:
+            cfg["courses"].pop(chosen["fullname"], None)
+            save_config(CONFIG_PATH, cfg)
+            print(f"  ✓ Cleared saved root for '{chosen['fullname']}'.")
+            continue
+        cfg["courses"][chosen["fullname"]] = str(picked)
+        save_config(CONFIG_PATH, cfg)
+        print(f"  ✓ Saved download root for '{chosen['fullname']}': {picked}")
+
+
+def _mask_secret(value: str | None) -> str:
+    return "*" * min(len(value), 8) if value else "(not set)"
+
+
+def _edit_credentials_menu(cfg: dict) -> bool:
+    """Edit credentials in JSON. Returns True if user or password changed."""
+    changed = False
+    while True:
+        user_disp = cfg["credentials"]["user"] or "(not set)"
+        pass_disp = _mask_secret(cfg["credentials"]["password"])
+        print_header("Config — Credentials")
+        print(f"│  [1] User:     {user_disp}")
+        print(f"│  [2] Password: {pass_disp}")
+        print_footer("back = menu", "exit = quit")
+
+        choice = ask_input("  > Option (1-2): ", allow_back=True, allow_courses=False)
+        if choice is BACK:
+            return changed
+        if choice == "1":
+            print("  none = clear | Enter = keep | back = menu | exit = quit")
+            val = ask_input("  > New user: ", allow_back=True, allow_courses=False)
+            if val is BACK or val == "":
+                continue
+            cfg["credentials"]["user"] = None if val.lower() == "none" else val
+            save_config(CONFIG_PATH, cfg)
+            changed = True
+            print("  ✓ User updated.")
+            continue
+        if choice == "2":
+            print("  none = clear | Enter = keep | exit = quit")
+            val = ask_password("  > New password (hidden): ")
+            if val == "":
+                continue
+            cfg["credentials"]["password"] = None if val.strip().lower() == "none" else val
+            save_config(CONFIG_PATH, cfg)
+            changed = True
+            print("  ✓ Password updated.")
+            continue
+        print("  ! Enter 1 or 2.")
+
+
+def _edit_defaults_menu(cfg: dict) -> bool:
+    """Edit default values in JSON. Returns True if base_url changed."""
+    url_changed = False
+    while True:
+        dflt = cfg["default"]
+        base_disp = dflt.get("base_url") or "(not set)"
+        root_disp = dflt.get("download_root") or "(current directory)"
+        threads_disp = parse_threads(dflt.get("threads"))
+        print_header("Config — Default Values")
+        print(f"│  [1] base_url:      {base_disp}")
+        print(f"│  [2] download_root: {root_disp}")
+        print(f"│  [3] threads:       {threads_disp}")
+        print_footer("back = menu", "exit = quit")
+
+        choice = ask_input("  > Option (1-3): ", allow_back=True, allow_courses=False)
+        if choice is BACK:
+            return url_changed
+        if choice == "1":
+            print("  none = clear | Enter = keep | back = menu | exit = quit")
+            val = ask_input("  > New base_url: ", allow_back=True, allow_courses=False)
+            if val is BACK or val == "":
+                continue
+            if val.lower() == "none":
+                dflt["base_url"] = None
+            else:
+                cleaned = val.strip().rstrip("/")
+                parsed = urlparse(cleaned)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    print("  ! URL must start with http:// or https://")
+                    continue
+                dflt["base_url"] = cleaned
+            save_config(CONFIG_PATH, cfg)
+            url_changed = True
+            print("  ✓ base_url updated.")
+            continue
+        if choice == "2":
+            print("  none = current directory | Enter = keep | back = menu | exit = quit")
+            val = ask_input("  > New download_root: ", allow_back=True, allow_courses=False)
+            if val is BACK or val == "":
+                continue
+            if val.lower() == "none":
+                dflt["download_root"] = None
+            else:
+                resolved = validate_folder_path(val)
+                if resolved is None:
+                    print(f"  ! Invalid folder path (or points to a file): '{val}'")
+                    continue
+                dflt["download_root"] = str(resolved)
+            save_config(CONFIG_PATH, cfg)
+            apply_runtime_config(cfg)
+            print("  ✓ download_root updated.")
+            continue
+        if choice == "3":
+            print("  0 = sequential | none = 0 | Enter = keep | back = menu | exit = quit")
+            val = ask_input("  > New threads (>= 0): ", allow_back=True, allow_courses=False)
+            if val is BACK or val == "":
+                continue
+            if val.lower() == "none":
+                dflt["threads"] = 0
+            elif val.isdigit():
+                dflt["threads"] = int(val)
+            else:
+                print("  ! Enter a non-negative integer (0, 1, 6, ...).")
+                continue
+            save_config(CONFIG_PATH, cfg)
+            apply_runtime_config(cfg)
+            print(f"  ✓ threads updated to {dflt['threads']}.")
+            continue
+        print("  ! Enter 1, 2, or 3.")
+
+
+def run_config_menu(cfg: dict) -> None:
+    session: requests.Session | None = None
+    sesskey = ""
+    courses_html: str | None = None
+    courses: list[dict] = []
+    extra_courses: list[dict] | None = None
+
+    def _reset_session() -> None:
+        nonlocal session, sesskey, courses_html, extra_courses
+        courses.clear()
+        extra_courses = None
+        courses_html = None
+        sesskey = ""
+        if session is not None:
+            session.cookies.clear()
+            session.close()
+            session = None
+
+    try:
+        while True:
+            print_header("Configuration")
+            print(f"│  File: {CONFIG_PATH}")
+            print("│")
+            print("│  [1] Edit credentials")
+            print("│  [2] Edit default values")
+            print("│  [3] Edit courses root")
+            print_footer("exit = quit")
+
+            choice = ask_input("  > Option (1-3): ", allow_back=False, allow_courses=False)
+            if choice == "1":
+                if _edit_credentials_menu(cfg):
+                    _reset_session()
+                continue
+            if choice == "2":
+                if _edit_defaults_menu(cfg):
+                    _reset_session()
+                continue
+            if choice == "3":
+                if session is None or not courses:
+                    _reset_session()
+                    session, sesskey, courses_html = make_session(cfg)
+                    courses = get_current_semester_courses(session, sesskey, prefetched_html=courses_html)
+                    if not courses:
+                        print("  ✗ No courses found.")
+                        continue
+                extra_courses = set_course_download_root_flow(
+                    cfg, courses, session, sesskey, courses_html, extra_courses
+                )
+                continue
+            print("  ! Enter 1, 2, or 3.")
+    except (KeyboardInterrupt, EOFError):
+        print("\n\n  Interrupted. Goodbye!")
+    finally:
+        _reset_session()
+
+
+def post_download_menu(dest_dir: Path) -> object:
+    print_header("Next Step")
+    print("│  [1] Go to directory")
+    print_footer("back = files", "courses = courses", "exit = quit")
+
+    while True:
+        choice = ask_input("  > Option: ", allow_back=True)
+        if choice is BACK:
+            return BACK
+        if choice == "1":
+            open_directory(dest_dir)
+            continue
+        print("  ! Enter 1.")
+
+
