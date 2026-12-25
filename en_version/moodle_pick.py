@@ -327,3 +327,127 @@ def section_letter(index: int) -> str:
     return "".join(reversed(chars))
 
 
+# ── Configuration & concurrency ───────────────────────────────────────────────
+
+def parse_threads(value) -> int:
+    # Read the thread count from JSON with no upper limit; any invalid value becomes 0 (sequential).
+    # Note: bool is a subclass of int in Python, so reject booleans explicitly.
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return 0
+
+
+def run_parallel(fn, items: list, workers: int | None = None) -> list:
+    count = THREADS if workers is None else parse_threads(workers)
+    if count <= 0 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        return list(pool.map(fn, items))
+
+
+def default_config() -> dict:
+    return {
+        "credentials": {"user": None, "password": None},
+        "default": {"base_url": None, "download_root": None, "threads": 6},
+        "courses": {},
+    }
+
+
+def save_config(path: Path, cfg: dict) -> None:
+    path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _clean_optional_str(val) -> str | None:
+    if val is None or isinstance(val, (bool, list, dict)):
+        return None
+    s = unicodedata.normalize("NFC", str(val).strip())
+    return s or None
+
+
+def load_config(path: Path) -> dict:
+    cfg = default_config()
+    if not path.exists():
+        save_config(path, cfg)
+        return cfg
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return cfg
+    except Exception:
+        print(f"  ! Could not parse '{path.name}' — using defaults.")
+        return cfg
+
+    creds = raw.get("credentials")
+    if isinstance(creds, dict):
+        cfg["credentials"]["user"] = _clean_optional_str(creds.get("user"))
+        cfg["credentials"]["password"] = _clean_optional_str(creds.get("password"))
+
+    dflt = raw.get("default")
+    if isinstance(dflt, dict):
+        cfg["default"]["base_url"] = _clean_optional_str(dflt.get("base_url"))
+        cfg["default"]["download_root"] = _clean_optional_str(dflt.get("download_root"))
+        cfg["default"]["threads"] = parse_threads(dflt.get("threads"))
+    else:
+        cfg["default"]["threads"] = 0
+
+    courses_map = raw.get("courses")
+    if isinstance(courses_map, dict):
+        cleaned_courses = {}
+        for k, v in courses_map.items():
+            ck, cv = _clean_optional_str(k), _clean_optional_str(v)
+            if ck and cv:
+                cleaned_courses[ck] = cv
+        cfg["courses"] = cleaned_courses
+
+    return cfg
+
+
+def apply_runtime_config(cfg: dict) -> None:
+    global THREADS, WORK_DIR
+    dflt = cfg.get("default") if isinstance(cfg, dict) else None
+    if not isinstance(dflt, dict):
+        THREADS = 0
+        WORK_DIR = Path.cwd().resolve()
+        return
+
+    THREADS = parse_threads(dflt.get("threads"))
+    valid_root = validate_folder_path(dflt.get("download_root"))
+    WORK_DIR = valid_root if valid_root is not None else Path.cwd().resolve()
+
+
+def has_config_flag(argv: list[str]) -> bool:
+    return "-config" in [str(a).strip().lower() for a in argv]
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str | None, int]:
+    """
+    Parse optional quick-download flags:
+      -last -f      -> ('f', 1)
+      -last -s      -> ('s', 1)
+      -last -f -x   -> ('f', x)
+      -last -s -x   -> ('s', x)
+    """
+    tokens = [str(a).strip().lower() for a in argv]
+    if "-last" not in tokens:
+        return None, 0
+
+    rest = tokens[tokens.index("-last") + 1 :]
+    mode: str | None = None
+    count = 1
+    for tok in rest:
+        if tok in ("-f", "-s"):
+            mode = tok[1:]
+        elif re.fullmatch(r"-\d+", tok):
+            n = int(tok[1:])
+            if n >= 1:
+                count = n
+        else:
+            break
+    return (mode, count) if mode else (None, 0)
+
+

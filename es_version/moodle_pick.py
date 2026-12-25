@@ -327,3 +327,127 @@ def letra_seccion(indice: int) -> str:
     return "".join(reversed(caracteres))
 
 
+# ── Configuración y concurrencia ──────────────────────────────────────────────
+
+def interpretar_hilos(valor) -> int:
+    # Toma los hilos directamente del JSON sin poner un tope máximo; si no es válido, usa 0 (secuencial).
+    # En Python bool hereda de int, así que descartamos booleanos explícitamente.
+    if isinstance(valor, bool) or valor is None:
+        return 0
+    if isinstance(valor, int):
+        return valor if valor >= 0 else 0
+    if isinstance(valor, str) and valor.strip().isdigit():
+        return int(valor.strip())
+    return 0
+
+
+def ejecutar_en_paralelo(fn, items: list, hilos: int | None = None) -> list:
+    cantidad = HILOS if hilos is None else interpretar_hilos(hilos)
+    if cantidad <= 0 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=cantidad) as grupo:
+        return list(grupo.map(fn, items))
+
+
+def config_por_defecto() -> dict:
+    return {
+        "credenciales": {"usuario": None, "contrasena": None},
+        "por_defecto": {"url_base": None, "carpeta_raiz": None, "hilos": 6},
+        "cursos": {},
+    }
+
+
+def guardar_configuracion(ruta: Path, config: dict) -> None:
+    ruta.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _limpiar_cadena_opcional(val) -> str | None:
+    if val is None or isinstance(val, (bool, list, dict)):
+        return None
+    texto = unicodedata.normalize("NFC", str(val).strip())
+    return texto or None
+
+
+def cargar_configuracion(ruta: Path) -> dict:
+    config = config_por_defecto()
+    if not ruta.exists():
+        guardar_configuracion(ruta, config)
+        return config
+
+    try:
+        crudo = json.loads(ruta.read_text(encoding="utf-8"))
+        if not isinstance(crudo, dict):
+            return config
+    except Exception:
+        print(f"  ! No se pudo leer '{ruta.name}' — usando valores por defecto.")
+        return config
+
+    creds = crudo.get("credenciales")
+    if isinstance(creds, dict):
+        config["credenciales"]["usuario"] = _limpiar_cadena_opcional(creds.get("usuario"))
+        config["credenciales"]["contrasena"] = _limpiar_cadena_opcional(creds.get("contrasena"))
+
+    dflt = crudo.get("por_defecto")
+    if isinstance(dflt, dict):
+        config["por_defecto"]["url_base"] = _limpiar_cadena_opcional(dflt.get("url_base"))
+        config["por_defecto"]["carpeta_raiz"] = _limpiar_cadena_opcional(dflt.get("carpeta_raiz"))
+        config["por_defecto"]["hilos"] = interpretar_hilos(dflt.get("hilos"))
+    else:
+        config["por_defecto"]["hilos"] = 0
+
+    mapa_cursos = crudo.get("cursos")
+    if isinstance(mapa_cursos, dict):
+        cursos_limpios = {}
+        for k, v in mapa_cursos.items():
+            ck, cv = _limpiar_cadena_opcional(k), _limpiar_cadena_opcional(v)
+            if ck and cv:
+                cursos_limpios[ck] = cv
+        config["cursos"] = cursos_limpios
+
+    return config
+
+
+def aplicar_config_ejecucion(config: dict) -> None:
+    global HILOS, DIR_TRABAJO
+    dflt = config.get("por_defecto") if isinstance(config, dict) else None
+    if not isinstance(dflt, dict):
+        HILOS = 0
+        DIR_TRABAJO = Path.cwd().resolve()
+        return
+
+    HILOS = interpretar_hilos(dflt.get("hilos"))
+    raiz_valida = validar_ruta_carpeta(dflt.get("carpeta_raiz"))
+    DIR_TRABAJO = raiz_valida if raiz_valida is not None else Path.cwd().resolve()
+
+
+def tiene_bandera_config(argv: list[str]) -> bool:
+    return "-config" in [str(a).strip().lower() for a in argv]
+
+
+def analizar_argumentos_cli(argv: list[str]) -> tuple[str | None, int]:
+    """
+    Analiza banderas opcionales de descarga rápida:
+      -last -f      -> ('f', 1)
+      -last -s      -> ('s', 1)
+      -last -f -x   -> ('f', x)
+      -last -s -x   -> ('s', x)
+    """
+    tokens = [str(a).strip().lower() for a in argv]
+    if "-last" not in tokens:
+        return None, 0
+
+    resto = tokens[tokens.index("-last") + 1 :]
+    modo: str | None = None
+    cantidad = 1
+    for tok in resto:
+        if tok in ("-f", "-s"):
+            modo = tok[1:]
+        elif re.fullmatch(r"-\d+", tok):
+            n = int(tok[1:])
+            if n >= 1:
+                cantidad = n
+        else:
+            break
+    return (modo, cantidad) if modo else (None, 0)
+
+
