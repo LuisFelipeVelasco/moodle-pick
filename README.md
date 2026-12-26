@@ -46,16 +46,53 @@ Install the dependencies:
 pip install -r requirements.txt
 ```
 
-Inside the activated virtual environment, run the English version (use `python3` instead of `python` on macOS/Linux if running outside `venv`):
+### Run from Anywhere as `moodle`
 
-```bash
-python en_version/moodle_pick.py
+Set up a `moodle` launcher once so you can type `moodle` from any directory without activating `venv` or typing the script path (swap `en_version` for `es_version` if you prefer Spanish).
+
+On **Windows** (PowerShell, run from inside the `moodle-pick` folder):
+
+```powershell
+$py = if (Test-Path "$PWD\venv\Scripts\python.exe") { "$PWD\venv\Scripts\python.exe" } else { (Get-Command python).Source }
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\bin" | Out-Null
+@"
+@echo off
+"$py" "$PWD\en_version\moodle_pick.py" %*
+"@ | Set-Content -Encoding Default "$env:USERPROFILE\bin\moodle.cmd"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$env:USERPROFILE\bin*") { [Environment]::SetEnvironmentVariable("Path", "$userPath;$env:USERPROFILE\bin", "User") }
+$env:PATH += ";$env:USERPROFILE\bin"
 ```
 
-Or run the Spanish version:
+On **macOS / Linux**, make sure you are inside the `moodle-pick` folder, then create the `moodle` command:
 
 ```bash
-python es_version/moodle_pick.py
+PY="$(pwd)/venv/bin/python"; [ -x "$PY" ] || PY="$(command -v python3)"
+mkdir -p ~/.local/bin
+printf '#!/usr/bin/env bash\nexec "%s" "%s/en_version/moodle_pick.py" "$@"\n' "$PY" "$(pwd)" > ~/.local/bin/moodle
+chmod +x ~/.local/bin/moodle
+```
+
+Next, register `~/.local/bin` in your shell and reload it so the `moodle` command is recognized:
+
+- On **Linux** (`bash`):
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+- On **macOS** (`zsh`):
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+```
+
+Once configured, run `moodle` from any directory:
+
+```bash
+moodle
 ```
 
 ### Automatic Login and Configuration
@@ -65,7 +102,7 @@ On first run, `moodle-pick` automatically creates a JSON configuration file next
 To save your Moodle URL, username, password, thread count, default download root, or per-course download folders for automatic login, launch the configuration menu:
 
 ```bash
-python en_version/moodle_pick.py -config
+moodle -config
 ```
 
 You can also edit `en_version/moodle_config.json` directly:
