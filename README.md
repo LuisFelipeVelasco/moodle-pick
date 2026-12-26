@@ -22,8 +22,8 @@ Most Moodle downloaders mirror entire courses into a fixed directory tree or rel
 Python 3.10 or newer is recommended.
 
 ```bash
-git clone https://github.com/LuisFelipeVelasco/moodle.git
-cd moodle
+git clone https://github.com/LuisFelipeVelasco/moodle-pick.git
+cd moodle-pick
 
 python -m venv venv
 ```
