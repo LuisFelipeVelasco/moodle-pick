@@ -172,7 +172,6 @@ SUBIR_TAB = object()
 
 
 class IrACursos(Exception):
-    # Señal para saltar directamente a la lista de cursos desde cualquier submenú
     """Señal lanzada desde cualquier submenú para volver directamente a la lista de cursos."""
     pass
 
@@ -187,14 +186,14 @@ def _habilitar_colores_ansi() -> bool:
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
-            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            # -11 selecciona STD_OUTPUT_HANDLE; 0x0004 activa ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            handle = kernel32.GetStdHandle(-11)
             modo = ctypes.c_uint32()
             if kernel32.GetConsoleMode(handle, ctypes.byref(modo)):
                 return bool(kernel32.SetConsoleMode(handle, modo.value | 0x0004))
         except Exception:
             return False
     return True
-
 
 
 _USAR_COLORES = _habilitar_colores_ansi()
@@ -226,8 +225,7 @@ def imprimir_encabezado(titulo: str) -> None:
 
 
 def imprimir_pie(*opciones: str) -> None:
-    # Cierra la caja y muestra las opciones repetidas una sola vez en blanco negrita fuera de ella
-    """Cierra el panel actual e imprime los comandos globales una sola vez fuera de la caja."""
+    """Cierra el panel actual e imprime los comandos globales una sola vez fuera de la caja en blanco negrita."""
     print("└─────────────────────────────────────────")
     barra = " | ".join(op for op in opciones if op)
     if barra:
@@ -262,8 +260,8 @@ def pedir_contrasena(mensaje: str) -> str:
 # ── Limpieza de nombres, rutas y fechas ───────────────────────────────────────
 
 def limpiar_nombre(nombre: str | None, max_largo: int = 100) -> str:
-    # Normaliza acentos descompuestos (NFD de macOS) a NFC para mantener consistencia en todo sistema
     """Limpia un nombre de archivo para que sea seguro en Windows, macOS y Linux."""
+    # Normaliza acentos descompuestos (NFD de macOS) a NFC para mantener consistencia en todo sistema
     crudo = unicodedata.normalize("NFC", str(nombre or ""))
     limpio = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", crudo).strip().rstrip(".")
     if not limpio or not limpio.strip(" ."):
@@ -336,8 +334,7 @@ def validar_ruta_carpeta(crudo: str | None) -> Path | None:
 
 
 def corregir_codificacion(texto: str) -> str:
-    # Algunos servidores envían nombres UTF-8 interpretados como Latin-1 ('SESIÃ“N' -> 'SESIÓN')
-    """Repara textos con doble codificación Latin-1/UTF-8 frecuentes en Moodle."""
+    """Repara textos con doble codificación Latin-1/UTF-8 en cabeceras HTTP (p. ej. 'SESIÃ“N' -> 'SESIÓN')."""
     try:
         return texto.encode("latin-1").decode("utf-8")
     except (UnicodeEncodeError, UnicodeDecodeError):
@@ -363,8 +360,7 @@ def formatear_fecha(dt: datetime | None, con_hora: bool = False) -> str:
 
 
 def letra_seccion(indice: int) -> str:
-    # 0 -> 'a', 25 -> 'z', 26 -> 'aa', etc.
-    """Convierte un índice de sección desde cero en letras tipo Excel (a..z, aa..)."""
+    """Convierte un índice de sección desde cero en letras tipo Excel (0 -> a, 25 -> z, 26 -> aa)."""
     caracteres = []
     n = indice
     while True:
@@ -378,9 +374,8 @@ def letra_seccion(indice: int) -> str:
 # ── Configuración y concurrencia ──────────────────────────────────────────────
 
 def interpretar_hilos(valor) -> int:
-    # Toma los hilos directamente del JSON sin poner un tope máximo; si no es válido, usa 0 (secuencial).
-    # En Python bool hereda de int, así que descartamos booleanos explícitamente.
-    """Convierte el número de hilos configurado tratando valores inválidos o negativos como 0."""
+    """Convierte el número de hilos configurado sin tope máximo, tratando valores inválidos o negativos como 0."""
+    # En Python bool hereda de int, así que descartamos booleanos explícitamente
     if isinstance(valor, bool) or valor is None:
         return 0
     if isinstance(valor, int):
@@ -713,11 +708,11 @@ def obtener_todos_los_cursos(
 def obtener_cursos_actuales(
     sesion: requests.Session, sesskey: str, html_precargado: str | None = None
 ) -> list[dict]:
-    # Si existe la pestaña 'Semestre actual' (ej. Univalle), muestra esos cursos; si no, carga todos
     """Devuelve los cursos del semestre actual o todos los cursos si no existe ese bloque."""
     texto_html = html_precargado if html_precargado is not None else sesion.get(f"{URL_BASE}/my/courses.php", timeout=25).text
     sopa = BeautifulSoup(texto_html, "html.parser")
 
+    # Si existe la pestaña 'Semestre actual' (ej. Univalle), prioriza esos cursos sobre el listado completo
     for boton_tab in sopa.select('a[role="tab"], button[role="tab"], .nav-link'):
         if "semestre actual" in boton_tab.get_text(" ", strip=True).lower():
             id_destino = (
@@ -762,8 +757,7 @@ def agregar_parametro_url(url: str, clave: str, valor: str) -> str:
 
 
 def extraer_url_pluginfile_incrustada(texto_html: str, url_base: str) -> str | None:
-    # Moodle suele envolver PDFs y documentos dentro de una página HTML con <object> o <iframe>
-    """Busca un enlace directo /pluginfile.php/ dentro de una página HTML envolvente."""
+    """Busca un enlace directo /pluginfile.php/ dentro de una página HTML envolvente (<object>/<iframe>)."""
     sopa = BeautifulSoup(texto_html, "html.parser")
     for css, attr in (
         ('object[data*="/pluginfile.php/"]', "data"),
@@ -909,7 +903,6 @@ def extraer_fecha_seccion(el_seccion, nombre_seccion: str) -> datetime | None:
 
 
 def extraer_titulo_seccion_limpio(sec) -> str:
-    # Limpia textos auxiliares de Moodle ("Seleccionar sección ... Colapsar Expandir ...")
     """Extrae el título limpio de una sección eliminando textos ocultos de accesibilidad."""
     el_titulo = sec.select_one(
         ".sectionname a, .sectionname, h3.sectionname, [data-for='section_title'] a, "
@@ -919,6 +912,7 @@ def extraer_titulo_seccion_limpio(sec) -> str:
         return "General"
 
     crudo = el_titulo.get_text(" ", strip=True)
+    # Limpia prefijos y etiquetas de lector de pantalla ("Seleccionar sección ... Colapsar Expandir ...")
     crudo = re.sub(r"^\s*(Seleccionar sección|Select section)\s+", "", crudo, flags=re.I)
     crudo = re.split(r"\s+(?:Colapsar|Expandir|Collapse|Expand)\b", crudo, maxsplit=1, flags=re.I)[0]
     return re.sub(r"\s+", " ", crudo).strip() or "General"
@@ -2200,10 +2194,10 @@ def _autoseleccionar_ultimos(archivos: list[dict], modo: str, cantidad: int) -> 
 
 
 def _clave_reserva_ruta(ruta: Path) -> str:
-    # Windows (NTFS) y macOS (APFS por defecto) ignoran mayúsculas/minúsculas, pero PosixPath en
-    # macOS sí las distingue en Python; normalizamos para que dos hilos no pisen el mismo archivo.
     """Normaliza una ruta resuelta para evitar colisiones de descarga entre hilos en cualquier SO."""
     texto = unicodedata.normalize("NFC", str(ruta))
+    # NTFS (Windows) y APFS por defecto (macOS) ignoran mayúsculas/minúsculas, mientras que PosixPath en
+    # Python sí las distingue; normalizamos en ambos para que dos hilos no pisen el mismo archivo
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return texto.casefold()
     return texto

@@ -172,7 +172,6 @@ CD_UP = object()
 
 
 class GoToCourses(Exception):
-    # Used to jump straight back to the course list from any nested prompt
     """Signal raised from nested prompts to jump straight back to the course list."""
     pass
 
@@ -187,14 +186,14 @@ def _enable_ansi_colors() -> bool:
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
-            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            # -11 selects STD_OUTPUT_HANDLE; 0x0004 enables ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            handle = kernel32.GetStdHandle(-11)
             mode = ctypes.c_uint32()
             if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                 return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
         except Exception:
             return False
     return True
-
 
 
 _USE_COLORS = _enable_ansi_colors()
@@ -226,8 +225,7 @@ def print_header(title: str) -> None:
 
 
 def print_footer(*options: str) -> None:
-    # Close the box first, then print global/navigation options once outside the box in bold white
-    """Close a console panel and print navigation commands once outside the box."""
+    """Close a console panel and print navigation commands once outside the box in bold white."""
     print("└─────────────────────────────────────────")
     bar = " | ".join(opt for opt in options if opt)
     if bar:
@@ -262,8 +260,8 @@ def ask_password(prompt: str) -> str:
 # ── String, path, and date sanitizers ─────────────────────────────────────────
 
 def clean_name(name: str | None, max_len: int = 100) -> str:
-    # Normalize macOS NFD decomposed accents to NFC so names match consistently on all OSes
     """Sanitize a filename so it is safe on Windows, macOS, and Linux filesystems."""
+    # Normalize macOS NFD decomposed accents to NFC so names match consistently on all OSes
     raw = unicodedata.normalize("NFC", str(name or ""))
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw).strip().rstrip(".")
     if not cleaned or not cleaned.strip(" ."):
@@ -336,8 +334,7 @@ def validate_folder_path(raw: str | None) -> Path | None:
 
 
 def fix_mojibake(text: str) -> str:
-    # Some servers send UTF-8 filenames in HTTP headers decoded as Latin-1 ('SESIÃ“N' -> 'SESIÓN')
-    """Repair Latin-1/UTF-8 mojibake commonly found in Moodle Content-Disposition headers."""
+    """Repair Latin-1/UTF-8 mojibake in HTTP headers (e.g. 'SESIÃ“N' -> 'SESIÓN')."""
     try:
         return text.encode("latin-1").decode("utf-8")
     except (UnicodeEncodeError, UnicodeDecodeError):
@@ -363,8 +360,7 @@ def fmt_date(dt: datetime | None, with_time: bool = False) -> str:
 
 
 def section_letter(index: int) -> str:
-    # 0 -> 'a', 25 -> 'z', 26 -> 'aa', etc.
-    """Convert a zero-based section index into Excel-style letters (a..z, aa..)."""
+    """Convert a zero-based section index into Excel-style letters (0 -> a, 25 -> z, 26 -> aa)."""
     chars = []
     n = index
     while True:
@@ -378,9 +374,8 @@ def section_letter(index: int) -> str:
 # ── Configuration & concurrency ───────────────────────────────────────────────
 
 def parse_threads(value) -> int:
-    # Read the thread count from JSON with no upper limit; any invalid value becomes 0 (sequential).
-    # Note: bool is a subclass of int in Python, so reject booleans explicitly.
-    """Parse the configured thread count, treating invalid or negative values as 0."""
+    """Parse the configured thread count with no upper cap, treating invalid or negative values as 0."""
+    # In Python bool is a subclass of int, so reject booleans explicitly
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, int):
@@ -713,11 +708,11 @@ def get_all_courses(
 def get_current_semester_courses(
     session: requests.Session, sesskey: str, prefetched_html: str | None = None
 ) -> list[dict]:
-    # Prefer the 'Semestre actual' tab when present (e.g. Univalle); otherwise fall back to all courses
     """Return courses in the current-semester block, falling back to all courses if absent."""
     html_text = prefetched_html if prefetched_html is not None else session.get(f"{BASE_URL}/my/courses.php", timeout=25).text
     soup = BeautifulSoup(html_text, "html.parser")
 
+    # Prefer the 'Semestre actual' tab when present (e.g. Univalle); otherwise load all enrolled courses
     for tab_btn in soup.select('a[role="tab"], button[role="tab"], .nav-link'):
         if "semestre actual" in tab_btn.get_text(" ", strip=True).lower():
             target_id = (
@@ -762,8 +757,7 @@ def add_query_param(url: str, key: str, value: str) -> str:
 
 
 def extract_embedded_pluginfile_url(html_text: str, base_url: str) -> str | None:
-    # Moodle often wraps PDFs/Office files inside an HTML page with an <object> or <iframe>
-    """Find a direct /pluginfile.php/ download URL embedded inside an HTML wrapper page."""
+    """Find a direct /pluginfile.php/ download URL embedded inside an HTML wrapper (<object>/<iframe>)."""
     soup = BeautifulSoup(html_text, "html.parser")
     for css, attr in (
         ('object[data*="/pluginfile.php/"]', "data"),
@@ -909,7 +903,6 @@ def extract_date_from_section(sec_el, sec_name: str) -> datetime | None:
 
 
 def extract_clean_section_title(sec) -> str:
-    # Strip Moodle's accessibility noise ("Seleccionar sección ... Colapsar Expandir ...")
     """Extract a clean Moodle section title while stripping accessibility toggle text."""
     title_el = sec.select_one(
         ".sectionname a, .sectionname, h3.sectionname, [data-for='section_title'] a, "
@@ -919,6 +912,7 @@ def extract_clean_section_title(sec) -> str:
         return "General"
 
     raw = title_el.get_text(" ", strip=True)
+    # Strip Moodle's screen-reader prefixes and collapse/expand labels
     raw = re.sub(r"^\s*(Seleccionar sección|Select section)\s+", "", raw, flags=re.I)
     raw = re.split(r"\s+(?:Colapsar|Expandir|Collapse|Expand)\b", raw, maxsplit=1, flags=re.I)[0]
     return re.sub(r"\s+", " ", raw).strip() or "General"
@@ -2200,10 +2194,10 @@ def _auto_select_last(files: list[dict], mode: str, count: int) -> list[dict]:
 
 
 def _path_claim_key(path: Path) -> str:
-    # Windows (NTFS) and macOS (default APFS) are case-insensitive, while PosixPath on macOS is
-    # case-sensitive in Python — casefold on both so two threads never write to the same inode.
     """Normalize a resolved path for cross-platform duplicate-download locking."""
     s = unicodedata.normalize("NFC", str(path))
+    # NTFS (Windows) and default APFS (macOS) are case-insensitive, while PosixPath in Python is
+    # case-sensitive; casefold on both so two threads never write to the same underlying file
     if sys.platform.startswith("win") or sys.platform == "darwin":
         return s.casefold()
     return s
