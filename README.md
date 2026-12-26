@@ -1,6 +1,6 @@
 # moodle-pick
 
-An interactive command-line tool to browse Moodle courses and selectively download files, pages, external links, assignments, workshops, submissions, and forums into any local folder. Available in both English (`en_version/moodle_pick.py`) and Spanish (`es_version/moodle_pick.py`) for Windows, macOS, and Linux.
+An interactive command-line tool to browse Moodle courses and selectively download files, pages, external links, assignments, workshops, submissions, and forums into any local folder. Available in both English (`en_version/moodle_pick.py`) and Spanish (`es_version/moodle_pick.py`) for Windows and Linux.
 
 <p align="center">
   <img width="100%" alt="moodle-pick" src="moodle_pick_banner.png" />
@@ -33,7 +33,7 @@ python -m venv venv
 venv\Scripts\activate
 ```
 
-Or on macOS/Linux (using `python3`):
+Or on Linux (using `python3`):
 
 ```bash
 python3 -m venv venv
@@ -64,7 +64,7 @@ if ($userPath -notlike "*$env:USERPROFILE\bin*") { [Environment]::SetEnvironment
 $env:PATH += ";$env:USERPROFILE\bin"
 ```
 
-On **macOS / Linux**, make sure you are inside the `moodle-pick` folder, then create the `moodle` command:
+On **Linux**, make sure you are inside the `moodle-pick` folder, then create the `moodle` command:
 
 ```bash
 PY="$(pwd)/venv/bin/python"; [ -x "$PY" ] || PY="$(command -v python3)"
@@ -75,18 +75,9 @@ chmod +x ~/.local/bin/moodle
 
 Next, register `~/.local/bin` in your shell and reload it so the `moodle` command is recognized:
 
-- On **Linux** (`bash`):
-
 ```bash
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
-```
-
-- On **macOS** (`zsh`):
-
-```bash
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc
 ```
 
 Once configured, run `moodle` from any directory:
@@ -162,7 +153,7 @@ Or `es_version/moodle_config_es.json` for the Spanish version:
 | `courses` / `cursos` | Any prompt | Jump directly back to the course list (or return to current-semester courses from `more`). |
 | `back` / `atras` | Nested menus | Return to the previous menu or view. |
 | `none` | `-config` prompts | Clear an optional setting (credential, default root, or per-course folder) back to `null`. |
-| `1` | Post-download menu | Open the destination folder in the system file manager (Windows Explorer, macOS Finder, or Linux/WSL). |
+| `1` | Post-download menu | Open the destination folder in the system file manager (Windows Explorer or Linux/WSL). |
 | `exit` / `salir` | Any prompt | Clear in-memory caches and session cookies and quit the program. |
 
 ## References
