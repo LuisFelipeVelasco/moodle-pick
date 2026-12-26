@@ -24,19 +24,19 @@ Python 3.10 or newer is recommended.
 ```bash
 git clone https://github.com/LuisFelipeVelasco/moodle-pick.git
 cd moodle-pick
-
-python -m venv venv
 ```
 
-Activate the environment on Windows:
+Create and activate the virtual environment on Windows:
 
 ```powershell
+python -m venv venv
 venv\Scripts\activate
 ```
 
-Or on macOS/Linux:
+Or on macOS/Linux (using `python3`):
 
 ```bash
+python3 -m venv venv
 source venv/bin/activate
 ```
 
@@ -46,7 +46,7 @@ Install the dependencies:
 pip install -r requirements.txt
 ```
 
-Run the English version:
+Inside the activated virtual environment, run the English version (use `python3` instead of `python` on macOS/Linux if running outside `venv`):
 
 ```bash
 python en_version/moodle_pick.py
